@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
 
 from lxscp.core import FileEntry, format_permissions, format_size, format_timestamp
 from lxscp.sites import Site, SiteStore
+from lxscp.sshconfig import lookup
 
 
 class Worker(QThread):
@@ -221,6 +222,9 @@ class LoginDialog(QDialog):
         self.save_button.clicked.connect(self._save)
         self.delete_button = QPushButton("Delete")
         self.delete_button.clicked.connect(self._delete)
+        self.import_button = QPushButton("Import from ~/.ssh/config")
+        self.import_button.setToolTip("Create a site for every host in your SSH config (wildcards are skipped)")
+        self.import_button.clicked.connect(self._import_ssh_config)
         self.login_button = QPushButton("Login")
         self.login_button.setDefault(True)
         self.login_button.clicked.connect(self._login)
@@ -233,6 +237,7 @@ class LoginDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addWidget(self.save_button)
         buttons.addWidget(self.delete_button)
+        buttons.addWidget(self.import_button)
         buttons.addStretch(1)
         buttons.addWidget(self.login_button)
         buttons.addWidget(close_button)
@@ -350,13 +355,29 @@ class LoginDialog(QDialog):
             self.store.delete(site.name)
             self._reload_sites()
 
+    def _import_ssh_config(self):
+        added, skipped = self.store.import_ssh_config()
+        if added:
+            self._reload_sites(select=added[0])
+            self._on_site_selected(self.site_list.currentItem())
+        text = f"Imported {len(added)} site(s) from ~/.ssh/config."
+        if skipped:
+            text += f"\nSkipped {len(skipped)} that already exist: {', '.join(skipped)}"
+        if not added and not skipped:
+            text = "No hosts found in ~/.ssh/config (entries with wildcards are not imported)."
+        self.inform("Import from ~/.ssh/config", text)
+
+    def inform(self, title: str, text: str) -> None:
+        """Show a message (replaced in tests)."""
+        QMessageBox.information(self, title, text)
+
     # -- result --------------------------------------------------------------
 
     def _login(self):
         if not self.host.text().strip():
             QMessageBox.warning(self, "Login", "Enter a host name.")
             return
-        if not self.username.text().strip():
+        if not self.username.text().strip() and not lookup(self.host.text().strip()).user:
             QMessageBox.warning(self, "Login", "Enter a user name.")
             return
         site = self.current_site()

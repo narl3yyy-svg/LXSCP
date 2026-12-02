@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 from dataclasses import asdict, dataclass, fields
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+import paramiko
 
 from lxscp.core import config_dir
 from lxscp.passwords import PasswordStore
+from lxscp.sshconfig import importable_hosts
 
 
 @dataclass
@@ -84,6 +88,27 @@ class SiteStore:
 
     def passphrase(self, site: Site) -> str:
         return self.passwords.get(passphrase_key(site.name)) if site.save_passphrase else ""
+
+    def import_ssh_config(self, config: Optional[paramiko.SSHConfig] = None) -> Tuple[List[str], List[str]]:
+        """Create a site for every concrete Host in ~/.ssh/config.
+
+        The site's host is the alias, so HostName, IdentityFile and ProxyJump keep coming
+        from the config when connecting. Returns (added, skipped because the name exists).
+        """
+        sites = self.load()
+        existing = {s.name for s in sites}
+        added, skipped = [], []
+        for host in importable_hosts(config):
+            if host.alias in existing:
+                skipped.append(host.alias)
+                continue
+            sites.append(Site(name=host.alias, host=host.alias, port=host.port or 22,
+                              username=host.user or getpass.getuser()))
+            existing.add(host.alias)
+            added.append(host.alias)
+        if added:
+            self.save_all(sites)
+        return added, skipped
 
     def delete(self, name: str) -> None:
         self.save_all([s for s in self.load() if s.name != name])

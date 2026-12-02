@@ -47,6 +47,7 @@ from lxscp.core import (
 from lxscp.dialogs import LoginDialog, PropertiesDialog, run_worker_modal
 from lxscp.panels import FilePanel, LocalPanel, RemotePanel
 from lxscp.sites import SiteStore
+from lxscp.sshconfig import lookup as ssh_lookup
 
 APP_NAME = "LXSCP"
 ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
@@ -236,7 +237,8 @@ class MainWindow(QMainWindow):
             who = f"{self.session.username}@{self.session.host}"
             if self.session.port != 22:
                 who += f":{self.session.port}"
-            self.connection_label.setText(f"SFTP  {who}")
+            via = f"  via {', '.join(self.session.jump_hosts)}" if self.session.jump_hosts else ""
+            self.connection_label.setText(f"SFTP  {who}{via}")
             self.setWindowTitle(f"{who} - {APP_NAME}")
         else:
             self.connection_label.setText("Not connected")
@@ -318,13 +320,17 @@ class MainWindow(QMainWindow):
         self.disconnect_session()
         params = dict(params)
         original = dict(params)
-        who = f"{params.get('username', '')}@{params['host']}"
+        who = f"{params.get('username') or ssh_lookup(params['host']).user}@{params['host']}"
         password_prompts = 0
         while True:
             self.busy = True
 
+            # Port 22 is the login dialog's default, so let ~/.ssh/config choose then.
+            port = params.get("port") or 22
+            port = None if port == 22 else port
+
             def work(worker):
-                self.session.connect(params["host"], params.get("port", 22), params.get("username", ""),
+                self.session.connect(params["host"], port, params.get("username", ""),
                                      params.get("password") or None, params.get("key_file") or None,
                                      params.get("passphrase") or None)
                 if worker.cancel_event.is_set():
@@ -806,6 +812,17 @@ def _is_auth_failure(error) -> bool:
     return type(error) is paramiko.SSHException and "authentication methods" in str(error)
 
 
+def login_params_from_url(url: str) -> dict:
+    """Login dialog values for ``sftp://...``, filling user and port from ~/.ssh/config aliases."""
+    params = parse_sftp_url(url)
+    found = ssh_lookup(params["host"])
+    if not params["username"]:
+        params["username"] = found.user
+    if params["port"] == 22 and found.port:
+        params["port"] = found.port
+    return params
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     parser = argparse.ArgumentParser(prog="lxscp", description="WinSCP-style SFTP client for Linux and macOS")
@@ -826,7 +843,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     initial = None
     if args.url:
         try:
-            initial = parse_sftp_url(args.url)
+            initial = login_params_from_url(args.url)
         except ValueError as exc:
             QMessageBox.warning(window, APP_NAME, str(exc))
     QTimer.singleShot(0, lambda: window.show_login(initial))

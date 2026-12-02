@@ -18,6 +18,8 @@ from urllib.parse import unquote, urlsplit
 
 import paramiko
 
+from lxscp.sshconfig import load_ssh_config, resolve, resolve_jump
+
 # bytes_done, bytes_total, current item
 ProgressCallback = Callable[[int, int, str], None]
 
@@ -281,6 +283,16 @@ class UnknownHostKey(Exception):
         return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
+class JumpHostError(ConnectionError):
+    """Logging in to a ProxyJump host failed (they must accept your key or ssh-agent)."""
+
+    def __init__(self, hop: str, error: BaseException):
+        self.hop = hop
+        self.error = error
+        super().__init__(f"Could not log in to jump host '{hop}': {error_text(error)}\n"
+                         f"Jump hosts are logged in to with your SSH keys or ssh-agent.")
+
+
 class _ReportUnknownHostKey(paramiko.MissingHostKeyPolicy):
     def missing_host_key(self, client, hostname, key):
         raise UnknownHostKey(hostname, key)
@@ -296,6 +308,26 @@ def trust_host_key(hostname: str, key: paramiko.PKey, path: Optional[str] = None
     os.makedirs(os.path.dirname(path), exist_ok=True)
     keys.save(path)
     os.chmod(path, 0o600)
+
+
+def _connect_client(client: paramiko.SSHClient, hostname: str, port: int, username: str,
+                    password: Optional[str], key_files: Sequence[str], passphrase: Optional[str],
+                    timeout: float, sock, look_for_keys: bool) -> None:
+    keys = [k for k in (os.path.expanduser(f) for f in key_files) if os.path.exists(k)]
+    client.connect(
+        hostname=hostname,
+        port=port,
+        username=username,
+        password=password or None,
+        key_filename=keys or None,
+        passphrase=passphrase or None,
+        timeout=timeout,
+        banner_timeout=timeout,
+        auth_timeout=timeout,
+        allow_agent=True,
+        look_for_keys=look_for_keys,
+        sock=sock,
+    )
 
 
 def _remote_owner(attr: paramiko.SFTPAttributes) -> str:
@@ -330,65 +362,94 @@ def _locked(method):
 class RemoteSession:
     """A single SSH/SFTP connection. Safe to use from several threads (calls are serialized)."""
 
-    def __init__(self, known_hosts_path: Optional[str] = None):
+    def __init__(self, known_hosts_path: Optional[str] = None, ssh_config_path: Optional[str] = None):
         self.lock = threading.RLock()
         self.known_hosts_path = known_hosts_path or known_hosts_file()
+        self.ssh_config_path = ssh_config_path  # None: ~/.ssh/config
         self.client: Optional[paramiko.SSHClient] = None
         self.sftp: Optional[paramiko.SFTPClient] = None
-        self.host = ""
+        self._jump_clients: List[paramiko.SSHClient] = []
+        self.host = ""  # as the user typed it (may be an ~/.ssh/config alias)
+        self.hostname = ""  # the real host name connected to
         self.port = 22
         self.username = ""
+        self.jump_hosts: List[str] = []  # ProxyJump hops, "[user@]host[:port]"
         self.home = "/"
 
     # -- connection -------------------------------------------------------
 
+    def _new_client(self) -> paramiko.SSHClient:
+        """An SSHClient with LXSCP's host key policy: unknown keys are reported, changed keys refused."""
+        client = paramiko.SSHClient()
+        client.load_system_host_keys()
+        if os.path.exists(self.known_hosts_path):
+            client.get_host_keys().load(self.known_hosts_path)
+        client.set_missing_host_key_policy(_ReportUnknownHostKey())
+        return client
+
     def connect(
         self,
         host: str,
-        port: int = 22,
+        port: Optional[int] = 22,
         username: str = "",
         password: Optional[str] = None,
         key_filename: Optional[str] = None,
         passphrase: Optional[str] = None,
         timeout: float = 15.0,
     ) -> None:
+        """Connect, applying ~/.ssh/config for ``host``.
+
+        Values passed here win over the config; ``port=None`` lets the config choose it.
+        ProxyJump hops are connected in turn, each one tunnelling to the next.
+        """
         host = validate_host(host)
-        port = validate_port(port)
-        username = (username or "").strip()
+        if port is not None:
+            port = validate_port(port)
+        if key_filename and not os.path.exists(os.path.expanduser(key_filename)):
+            raise FileNotFoundError(f"Private key file not found: {key_filename}")
+        config = load_ssh_config(self.ssh_config_path)
+        target = resolve(host, port, (username or "").strip(), key_filename or "", config)
+        username = target.user
         if not username:
             raise ValueError("User name is required.")
+        port = target.port or 22
 
         self.disconnect()
-        client = paramiko.SSHClient()
-        client.load_system_host_keys()
-        if os.path.exists(self.known_hosts_path):
-            client.get_host_keys().load(self.known_hosts_path)
-        client.set_missing_host_key_policy(_ReportUnknownHostKey())
+        clients: List[paramiko.SSHClient] = []
         try:
-            client.connect(
-                hostname=host,
-                port=port,
-                username=username,
-                password=password or None,
-                key_filename=os.path.expanduser(key_filename) if key_filename else None,
-                passphrase=passphrase or None,
-                timeout=timeout,
-                banner_timeout=timeout,
-                auth_timeout=timeout,
-                allow_agent=True,
-                look_for_keys=not (password or key_filename),
-            )
+            sock = None
+            hops = [resolve_jump(hop, config) for hop in target.proxy_jump]
+            for index, hop in enumerate(hops):
+                client = self._new_client()
+                clients.append(client)
+                try:
+                    _connect_client(client, hop.hostname, hop.port or 22, hop.user, None,
+                                    hop.identity_files, passphrase, timeout, sock, look_for_keys=True)
+                except (UnknownHostKey, paramiko.BadHostKeyException):
+                    raise  # same checks as the final host: the GUI prompts or refuses
+                except (paramiko.AuthenticationException, paramiko.SSHException) as exc:
+                    raise JumpHostError(hop.alias, exc) from exc
+                following = hops[index + 1] if index + 1 < len(hops) else None
+                dest = (following.hostname, following.port or 22) if following else (target.hostname, port)
+                sock = client.get_transport().open_channel("direct-tcpip", dest, ("127.0.0.1", 0), timeout=timeout)
+            client = self._new_client()
+            clients.append(client)
+            _connect_client(client, target.hostname, port, username, password, target.identity_files,
+                            passphrase, timeout, sock, look_for_keys=not (password or key_filename))
             transport = client.get_transport()
             if transport is not None:
                 transport.set_keepalive(30)
             sftp = client.open_sftp()
             home = sftp.normalize(".")
         except BaseException:
-            client.close()
+            for c in reversed(clients):
+                c.close()
             raise
 
         self.client, self.sftp = client, sftp
-        self.host, self.port, self.username = host, port, username
+        self._jump_clients = clients[:-1]
+        self.host, self.hostname, self.port, self.username = host, target.hostname, port, username
+        self.jump_hosts = [str(hop) for hop in target.proxy_jump]
         self.home = home or "/"
 
     def is_connected(self) -> bool:
@@ -398,7 +459,8 @@ class RemoteSession:
         return transport is not None and transport.is_active()
 
     def disconnect(self) -> None:
-        for closer in (self.sftp, self.client):
+        # Close the final connection first, then the jump hosts it was tunnelled through.
+        for closer in (self.sftp, self.client, *reversed(self._jump_clients)):
             if closer is not None:
                 try:
                     closer.close()
@@ -406,6 +468,7 @@ class RemoteSession:
                     pass
         self.sftp = None
         self.client = None
+        self._jump_clients = []
 
     def _require(self) -> paramiko.SFTPClient:
         if self.sftp is None:

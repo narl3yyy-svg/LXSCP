@@ -33,7 +33,10 @@ between them over SSH/SFTP.
   their version and reopen it, or cancel
 - Remote folders load in the background, so a slow server never freezes the window
 - Path bar, parent/home/refresh buttons, sortable columns (folders always first)
-- Open a session from the command line: `lxscp sftp://user@host:2222/var/www`
+- Open a session from the command line: `lxscp sftp://user@host:2222/var/www` (`sftp://alias/path` works
+  with `~/.ssh/config` aliases too)
+- **`~/.ssh/config` support**: host aliases (HostName, User, Port, IdentityFile), `Include`, and
+  **ProxyJump** through one or more jump hosts; **Import from ~/.ssh/config** creates sites from your hosts
 
 ### Keyboard shortcuts
 
@@ -68,6 +71,21 @@ you don't have to press Save again. Next time you open the login dialog (for exa
 **Disconnect**), your last site is already selected with its password and passphrase filled in.
 
 ![LXSCP login dialog](docs/login.png)
+
+### Using `~/.ssh/config`
+
+Type a `Host` alias from `~/.ssh/config` as the *Host name* and LXSCP uses that entry's `HostName`, `User`,
+`Port` and `IdentityFile`. Anything you type in the login dialog wins over the config, except that port
+22 (the dialog's default) lets the config choose the port. `Include` lines are followed.
+
+`ProxyJump` (one or more hops, comma-separated) is supported: LXSCP logs in to each jump host in turn and
+tunnels to the next one through it. Jump hosts are logged in to with your SSH keys or ssh-agent (their
+own `IdentityFile` settings apply). Every hop gets the same host key check as the server itself: an
+unknown key is shown for you to accept, and a changed key is refused.
+
+**Import from ~/.ssh/config** in the login dialog creates a site for every `Host` entry without
+wildcards, skipping names you already have a site for. The site stores the alias, so later changes to
+your SSH config still apply.
 
 ## Install
 

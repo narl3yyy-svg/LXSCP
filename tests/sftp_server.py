@@ -19,19 +19,59 @@ PASSWORD = "secret"
 
 
 class _Server(paramiko.ServerInterface):
+    def __init__(self, allowed_key=None, forwards=None):
+        self.allowed_key = allowed_key
+        self.forwards = forwards if forwards is not None else {}
+
     def check_auth_password(self, username, password):
         if username == USERNAME and password == PASSWORD:
             return paramiko.AUTH_SUCCESSFUL
         return paramiko.AUTH_FAILED
 
     def check_auth_publickey(self, username, key):
+        if self.allowed_key is not None and username == USERNAME and key == self.allowed_key:
+            return paramiko.AUTH_SUCCESSFUL
         return paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
-        return "password"
+        return "password,publickey" if self.allowed_key is not None else "password"
 
     def check_channel_request(self, kind, chanid):
         return paramiko.OPEN_SUCCEEDED
+
+    def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        # Used as a ProxyJump hop: remember where this channel should be forwarded to.
+        self.forwards[chanid] = destination
+        return paramiko.OPEN_SUCCEEDED
+
+
+def _pump(channel, sock):
+    """Copy bytes both ways between an SSH channel and a TCP socket until either side closes."""
+    import select
+
+    try:
+        while True:
+            ready, _, _ = select.select([channel, sock], [], [], 0.5)
+            if channel in ready:
+                data = channel.recv(32768)
+                if not data:
+                    break
+                sock.sendall(data)
+            if sock in ready:
+                data = sock.recv(32768)
+                if not data:
+                    break
+                channel.sendall(data)
+            if channel.closed:
+                break
+    except (OSError, EOFError):
+        pass
+    finally:
+        for closer in (channel, sock):
+            try:
+                closer.close()
+            except (OSError, EOFError):
+                pass
 
 
 class _Handle(SFTPHandle):
@@ -169,9 +209,11 @@ def make_sftp_interface(root: str, with_posix_rename: bool = True):
 
 
 class SFTPTestServer:
-    def __init__(self, root: str, posix_rename: bool = True):
+    def __init__(self, root: str, posix_rename: bool = True, allowed_key=None):
         self.root = root
         self.posix_rename = posix_rename
+        self.allowed_key = allowed_key  # a PKey that may log in (needed to act as a jump host)
+        self.forwarded = []  # destinations of direct-tcpip channels opened through this server
         self.host_key = paramiko.RSAKey.generate(2048)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -192,12 +234,30 @@ class SFTPTestServer:
             transport = paramiko.Transport(conn)
             transport.add_server_key(self.host_key)
             transport.set_subsystem_handler("sftp", SFTPServer, make_sftp_interface(self.root, self.posix_rename))
+            server = _Server(self.allowed_key)
             try:
-                transport.start_server(server=_Server())
+                transport.start_server(server=server)
             except Exception:
                 transport.close()
                 continue
             self.transports.append(transport)
+            threading.Thread(target=self._accept_forwards, args=(transport, server), daemon=True).start()
+
+    def _accept_forwards(self, transport, server):
+        while transport.is_active() and not self._stop:
+            channel = transport.accept(0.5)
+            if channel is None:
+                continue
+            destination = server.forwards.pop(channel.get_id(), None)
+            if destination is None:
+                continue  # a session channel (SFTP) is handled by the subsystem
+            self.forwarded.append(destination)
+            try:
+                sock = socket.create_connection(destination, timeout=5)
+            except OSError:
+                channel.close()
+                continue
+            threading.Thread(target=_pump, args=(channel, sock), daemon=True).start()
 
     def stop(self):
         self._stop = True
