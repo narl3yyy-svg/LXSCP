@@ -360,8 +360,15 @@ class MainWindow(QMainWindow):
         self.act_disconnect = self._action("&Disconnect", self.disconnect_session, "Shift+Ctrl+D", "network-offline",
                                            SP.SP_DialogCloseButton, "Disconnect")
         self.act_quit = self._action("&Quit", self.close, "Ctrl+Q", "application-exit")
-        self.act_copy = self._action("&Copy to Other Panel", self.transfer_active, "F5", "edit-copy", SP.SP_ArrowForward,
-                                     "Upload/download the selected files to the other panel (F5)")
+        self.act_copy = self._action("&Copy to Other Panel", lambda: self.transfer_active(), "F5", "edit-copy",
+                                     SP.SP_ArrowForward,
+                                     "Copy the selected files to the other panel's folder (F5)")
+        self.act_copy_to = self._action("Copy &To...", lambda: self.transfer_active(ask_target=True), "Shift+F5",
+                                        "edit-copy", None, "Copy the selected files to a folder you type (Shift+F5)")
+        self.act_f5_asks = self._action("F5 Asks for the &Target Folder", self._set_f5_asks)
+        self.act_f5_asks.setCheckable(True)
+        self.act_f5_asks.setChecked(self.settings.value("f5_asks_target", False, type=bool))
+        self.act_f5_asks.setToolTip("Restore the old behaviour: F5 asks where to copy, like Shift+F5")
         self.act_upload = self._action("&Upload", self.upload_selected, None, "go-up", SP.SP_ArrowUp,
                                        "Upload selected local files")
         self.act_download = self._action("Do&wnload", self.download_selected, None, "go-down", SP.SP_ArrowDown,
@@ -416,7 +423,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self.act_quit)
         m = bar.addMenu("&Files")
-        m.addActions([self.act_edit, self.act_copy, self.act_upload, self.act_download])
+        m.addActions([self.act_edit, self.act_copy, self.act_copy_to, self.act_upload, self.act_download])
         m.addSeparator()
         m.addActions([self.act_rename, self.act_delete, self.act_delete_permanently, self.act_mkdir, self.act_props])
         m = bar.addMenu("&Commands")
@@ -428,6 +435,8 @@ class MainWindow(QMainWindow):
         m = bar.addMenu("&View")
         m.addAction(self.act_refresh)
         m.addAction(self.act_show_hidden)
+        m.addSeparator()
+        m.addAction(self.act_f5_asks)
         m.addAction(self.transfer_dock.toggleViewAction())
         m = bar.addMenu("&Help")
         m.addAction(self.act_about)
@@ -490,7 +499,7 @@ class MainWindow(QMainWindow):
             self.keep_up_label.setToolTip(f"Local changes in {keep_up['local']} are uploaded to {keep_up['remote']}. "
                                           f"Commands > Keep Remote Folder Up to Date turns it off.")
         connected = self.session.is_connected()
-        for action in (self.act_disconnect, self.act_upload, self.act_download, self.act_copy,
+        for action in (self.act_disconnect, self.act_upload, self.act_download, self.act_copy, self.act_copy_to,
                        self.act_compare, self.act_sync, self.act_keep_up, self.act_copy_url, self.act_terminal,
                        self.act_add_bookmark):
             action.setEnabled(connected)
@@ -799,21 +808,30 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ transfers
 
-    def transfer_active(self):
-        if self.active_panel is self.local:
-            self.upload_selected()
-        else:
-            self.download_selected()
+    def _set_f5_asks(self, checked: bool) -> None:
+        self.settings.setValue("f5_asks_target", checked)
 
-    def upload_selected(self):
+    def transfer_active(self, ask_target: Optional[bool] = None):
+        """F5: copy to the other panel's folder straight away (unless the preference says to ask).
+
+        Shift+F5 always asks for the target folder.
+        """
+        if ask_target is None:
+            ask_target = self.act_f5_asks.isChecked()
+        if self.active_panel is self.local:
+            self.upload_selected(ask_target)
+        else:
+            self.download_selected(ask_target)
+
+    def upload_selected(self, ask_target: bool = True):
         paths = [e.path for e in self.local.target_entries()]
         if paths:
-            self.upload(paths, self.remote.current_path)
+            self.upload(paths, self.remote.current_path, ask_target=ask_target)
 
-    def download_selected(self):
+    def download_selected(self, ask_target: bool = True):
         paths = [e.path for e in self.remote.target_entries()]
         if paths:
-            self.download(paths, self.local.current_path)
+            self.download(paths, self.local.current_path, ask_target=ask_target)
 
     def _on_drop_remote(self, paths, source_side, target):
         if source_side == "local":

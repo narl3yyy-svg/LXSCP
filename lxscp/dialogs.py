@@ -209,6 +209,7 @@ class LoginDialog(QDialog):
         self.password.setPlaceholderText("SSH password")
         self.save_password = QCheckBox("Save password")
         self.save_password.setToolTip(f"Store the password in the {store.passwords.backend_name}")
+        self.save_password.clicked.connect(self._warn_if_no_keyring)
         self.show_password = QCheckBox("Show")
         self.show_password.setToolTip("Show the password and key passphrase")
         self.show_password.toggled.connect(self._toggle_show)
@@ -221,6 +222,8 @@ class LoginDialog(QDialog):
         self.passphrase.setPlaceholderText("only if the private key is encrypted")
         self.save_passphrase = QCheckBox("Save passphrase")
         self.save_passphrase.setToolTip(f"Store the key passphrase in the {store.passwords.backend_name}")
+        self.save_passphrase.clicked.connect(self._warn_if_no_keyring)
+        self._warned_no_keyring = False
         passphrase_row = QHBoxLayout()
         passphrase_row.addWidget(self.passphrase, 1)
         passphrase_row.addWidget(self.save_passphrase)
@@ -288,6 +291,18 @@ class LoginDialog(QDialog):
             # Reopen on the site used last time, with its saved password/passphrase.
             self._reload_sites(select=store.last_used())
             self._on_site_selected(self.site_list.currentItem())
+
+    def _warn_if_no_keyring(self, checked: bool) -> None:
+        """Ticking a save box without a system keyring: say where the secret will go (once per dialog)."""
+        passwords = self.store.passwords
+        if not checked or passwords.uses_keyring or self._warned_no_keyring:
+            return
+        self._warned_no_keyring = True
+        self.inform("No keyring available",
+                    f"No system keyring (GNOME Keyring, KWallet or Keychain) is available, so saved passwords "
+                    f"and passphrases go into {passwords.backend_name} (passwords.json).\n\n"
+                    f"Only your user can read that file, but it is not encrypted. Untick the box if you "
+                    f"would rather type it each time.")
 
     def _toggle_show(self, on: bool) -> None:
         mode = QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password

@@ -37,6 +37,11 @@ class PasswordStore:
         self._keyring = _keyring() if use_keyring else None
 
     @property
+    def uses_keyring(self) -> bool:
+        """False when secrets fall back to the passwords.json file."""
+        return self._keyring is not None
+
+    @property
     def backend_name(self) -> str:
         return "system keyring" if self._keyring else "a private file in ~/.config/lxscp"
 

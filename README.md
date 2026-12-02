@@ -68,7 +68,8 @@ between them over SSH/SFTP.
 | Action | Linux | macOS |
 | --- | --- | --- |
 | New session (login) | `Ctrl+N` | `Cmd+N` |
-| Copy selection to the other panel | `F5` | `fn+F5` |
+| Copy selection to the other panel's folder | `F5` | `fn+F5` |
+| Copy selection to a folder you type | `Shift+F5` | `fn+Shift+F5` |
 | Edit / open file | `F4` | `fn+F4` |
 | Rename | `F2` | `fn+F2` |
 | New folder | `F7` | `fn+F7` |
@@ -89,6 +90,9 @@ between them over SSH/SFTP.
 | New tab / close tab | `Ctrl+T` / `Ctrl+W` | `Cmd+T` / `Cmd+W` |
 | Quit | `Ctrl+Q` | `Cmd+Q` |
 
+`F5` copies straight away; to have it ask for the target folder like before, tick
+*View > F5 Asks for the Target Folder*.
+
 On Mac laptops the F-keys need the `fn` key unless *Use F1, F2, etc. keys as standard function keys*
 is turned on in System Settings > Keyboard.
 
@@ -98,6 +102,9 @@ Click **New Session** (`Ctrl+N`), fill in *Host name*, *Port number*, *User name
 press **Login**. To keep the connection for next time press **Save**, and tick **Save password** if you
 want the password remembered too. For key-based logins, choose a *Private key file* and, if the key is
 encrypted, enter its *Key passphrase* and tick **Save passphrase**. Tick **Show** to see what you typed.
+
+If no system keyring is available, LXSCP tells you when you tick a save box that the secret will go
+into `~/.config/lxscp/passwords.json` instead (readable only by your user, but not encrypted).
 
 Ticking or unticking the save boxes on a saved site and pressing **Login** updates what is stored, so
 you don't have to press Save again. Next time you open the login dialog (for example after
@@ -242,7 +249,7 @@ python3 -m venv .venv
 | --- | --- | --- |
 | Saved sites (with their bookmarks), accepted host keys | `~/.config/lxscp/` | `~/.config/lxscp/` |
 | Saved passwords and passphrases | desktop keyring (GNOME Keyring / KWallet) | Keychain |
-| Window size and layout, last folder, show hidden files, compare subfolders | `~/.config/lxscp/lxscp.conf` | `~/Library/Preferences/com.lxscp.lxscp.plist` |
+| Window size and layout, last folder, show hidden files, compare subfolders, F5 behaviour | `~/.config/lxscp/lxscp.conf` | `~/Library/Preferences/com.lxscp.lxscp.plist` |
 
 If no keyring is available, saved passwords fall back to `~/.config/lxscp/passwords.json`, readable
 only by your user. `--uninstall` keeps all of these; `--purge` deletes them.

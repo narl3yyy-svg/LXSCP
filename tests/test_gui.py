@@ -1079,3 +1079,57 @@ def test_close_tab_with_transfers_asks(window, sftp_server):
     assert window.close_tab(0) and len(window.tabs) == 1
     window.wait_for_transfers()
     assert job.status in ("Cancelled", "Failed")
+
+
+# -- Phase 7: F5 and the keyring notice -----------------------------------------------------
+
+
+def test_f5_copies_without_asking_and_shift_f5_asks(window, sftp_server, local_root, remote_root, monkeypatch):
+    (local_root / "f.txt").write_text("f")
+    window.local.refresh()
+    assert connect(window, sftp_server)
+    asked = []
+    monkeypatch.setattr(window, "ask_text", lambda title, label, text="": asked.append(label) or text)
+    select(window.local, "f.txt")
+    window._set_active(window.local)
+    assert QKeySequence("F5") in window.act_copy.shortcuts()
+    window.act_copy.trigger()
+    window.wait_for_transfers()
+    assert asked == [] and (remote_root / "f.txt").read_text() == "f"
+
+    assert QKeySequence("Shift+F5") in window.act_copy_to.shortcuts()
+    window.act_copy_to.trigger()
+    window.wait_for_transfers()
+    assert asked == ["Upload 'f.txt' to remote directory:"]
+
+    window.act_f5_asks.trigger()  # the preference restores the old behaviour
+    assert window.settings.value("f5_asks_target", type=bool) is True
+    window.act_copy.trigger()
+    window.wait_for_transfers()
+    assert len(asked) == 2
+    window.act_f5_asks.trigger()
+
+
+def test_login_dialog_warns_when_no_keyring(qapp, tmp_path):
+    from lxscp.dialogs import LoginDialog
+    from lxscp.passwords import PasswordStore
+
+    store = SiteStore(str(tmp_path / "s.json"), PasswordStore(str(tmp_path / "p.json"), use_keyring=False))
+    d = LoginDialog(store)
+    messages = []
+    d.inform = lambda title, text: messages.append(text)
+    d.save_password.click()
+    assert len(messages) == 1 and store.passwords.backend_name in messages[0]
+    d.save_passphrase.click()  # told once per dialog
+    d.save_password.click()  # unticking never warns
+    assert len(messages) == 1
+
+    class FakeKeyring:
+        pass
+
+    with_keyring = PasswordStore(str(tmp_path / "p2.json"), use_keyring=False)
+    with_keyring._keyring = FakeKeyring()
+    d2 = LoginDialog(SiteStore(str(tmp_path / "s2.json"), with_keyring))
+    d2.inform = lambda title, text: messages.append(text)
+    d2.save_password.click()
+    assert len(messages) == 1
