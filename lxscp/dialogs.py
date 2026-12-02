@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -37,21 +37,52 @@ from lxscp.sites import Site, SiteStore
 from lxscp.sshconfig import lookup
 
 
+class GuiCaller(QObject):
+    """Lets background threads run a function on the GUI thread and wait for its result.
+
+    Create it on the GUI thread. Used to ask the user something in the middle of a transfer.
+    """
+
+    _call = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._call.connect(self._run, Qt.ConnectionType.QueuedConnection)
+
+    def call(self, fn: Callable[[], object]) -> object:
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        box: dict = {}
+        done = threading.Event()
+        self._call.emit((fn, box, done))
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def _run(self, call) -> None:
+        fn, box, done = call
+        try:
+            box["result"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
+            box["error"] = exc
+        finally:
+            done.set()
+
+
 class Worker(QThread):
     """Runs ``fn(worker)`` in a background thread."""
 
     progress = pyqtSignal(object, object, str)  # done, total, current item
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(object)
-    _gui_call = pyqtSignal(object)
 
     def __init__(self, fn: Callable[["Worker"], object], parent=None):
         super().__init__(parent)
         self._fn = fn
         self.cancel_event = threading.Event()
         self._last_report = 0.0
-        # The QThread object lives in the GUI thread, so this runs queued on the GUI thread.
-        self._gui_call.connect(self._run_gui_call, Qt.ConnectionType.QueuedConnection)
+        self._caller = GuiCaller(self)
 
     def run(self):
         try:
@@ -63,24 +94,7 @@ class Worker(QThread):
 
     def call_in_gui(self, fn: Callable[[], object]) -> object:
         """Run ``fn`` on the GUI thread and wait for its result (e.g. to ask the user something)."""
-        if threading.current_thread() is threading.main_thread():
-            return fn()
-        box: dict = {}
-        done = threading.Event()
-        self._gui_call.emit((fn, box, done))
-        done.wait()
-        if "error" in box:
-            raise box["error"]
-        return box.get("result")
-
-    def _run_gui_call(self, call) -> None:
-        fn, box, done = call
-        try:
-            box["result"] = fn()
-        except BaseException as exc:  # noqa: BLE001 - re-raised in the worker thread
-            box["error"] = exc
-        finally:
-            done.set()
+        return self._caller.call(fn)
 
     def report(self, done: int, total: int, name: str) -> None:
         now = time.monotonic()

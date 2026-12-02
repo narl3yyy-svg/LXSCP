@@ -8,19 +8,23 @@ import posixpath
 import shutil
 import sys
 import tempfile
+import threading
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import paramiko
-from PyQt6.QtCore import QFile, QFileSystemWatcher, QSettings, Qt, QTimer, QUrl
+from PyQt6.QtCore import QCoreApplication, QFile, QFileSystemWatcher, QSettings, Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
+    QDockWidget,
     QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QSplitter,
     QStyle,
     QToolBar,
@@ -44,10 +48,22 @@ from lxscp.core import (
     remote_parent,
     trust_host_key,
 )
-from lxscp.dialogs import LoginDialog, PropertiesDialog, run_worker_modal
+from lxscp.dialogs import GuiCaller, LoginDialog, PropertiesDialog, run_worker_modal
 from lxscp.panels import FilePanel, LocalPanel, RemotePanel
+from lxscp.queue_panel import QueueSignals, TransferPanel
 from lxscp.sites import SiteStore
 from lxscp.sshconfig import lookup as ssh_lookup
+from lxscp.transfers import (
+    CANCELLED,
+    DELETE,
+    DONE,
+    DOWNLOAD,
+    FAILED,
+    UPLOAD,
+    JobContext,
+    TransferJob,
+    TransferQueue,
+)
 
 APP_NAME = "LXSCP"
 ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
@@ -58,6 +74,8 @@ def move_to_trash(path: str) -> bool:
     ok, _trashed = QFile.moveToTrash(path)
     return bool(ok)
 
+
+_TITLES = {UPLOAD: "Uploading", DOWNLOAD: "Downloading", DELETE: "Deleting"}
 
 # Answers of ask_edit_conflict().
 OVERWRITE, RELOAD, CANCEL = "overwrite", "reload", "cancel"
@@ -91,6 +109,22 @@ class MainWindow(QMainWindow):
         self.remote.tree.files_dropped.connect(self._on_drop_remote)
         self.local.tree.files_dropped.connect(self._on_drop_local)
 
+        # Transfers run in a background queue on their own SFTP channel; only connecting is modal.
+        self._closing = False
+        self.gui = GuiCaller(self)
+        self.queue_signals = QueueSignals(self)
+        self.queue = TransferQueue(on_change=self.queue_signals.changed.emit, on_error=self._ask_job_error,
+                                   on_finished=self.queue_signals.finished.emit)
+        self.queue_signals.changed.connect(self._on_job_changed)
+        self._transfer_session: Optional[RemoteSession] = None
+        self._transfer_lock = threading.Lock()
+        self._edit_jobs: Dict[str, TransferJob] = {}
+        self.transfer_panel = TransferPanel(self.queue)
+        self.transfer_dock = QDockWidget("Transfers", self)
+        self.transfer_dock.setObjectName("transfers_dock")
+        self.transfer_dock.setWidget(self.transfer_panel)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.transfer_dock)
+
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.local)
         self.splitter.addWidget(self.remote)
@@ -101,6 +135,11 @@ class MainWindow(QMainWindow):
         self._create_menus()
         self._create_toolbar()
         self.connection_label = QLabel("Not connected")
+        self.transfer_progress = QProgressBar()
+        self.transfer_progress.setRange(0, 1000)
+        self.transfer_progress.setMaximumWidth(220)
+        self.transfer_progress.setVisible(False)
+        self.statusBar().addPermanentWidget(self.transfer_progress)
         self.statusBar().addPermanentWidget(self.connection_label)
 
         # Remote files opened for editing: local temp path -> remote path.
@@ -121,6 +160,11 @@ class MainWindow(QMainWindow):
         geometry = self.settings.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
+        state = self.settings.value("window_state")
+        if state is not None:
+            self.restoreState(state)
+        else:
+            self.resizeDocks([self.transfer_dock], [170], Qt.Orientation.Vertical)
         self.setWindowIcon(app_icon())
 
         start_dir = self.settings.value("local_dir", "", type=str)
@@ -189,6 +233,7 @@ class MainWindow(QMainWindow):
         m.addActions([self.act_rename, self.act_delete, self.act_delete_permanently, self.act_mkdir, self.act_props])
         m = bar.addMenu("&View")
         m.addAction(self.act_refresh)
+        m.addAction(self.transfer_dock.toggleViewAction())
         m = bar.addMenu("&Help")
         m.addAction(self.act_about)
 
@@ -317,7 +362,8 @@ class MainWindow(QMainWindow):
     def connect_to(self, params: dict) -> bool:
         if self.busy:
             return False
-        self.disconnect_session()
+        if not self.disconnect_session():
+            return False
         params = dict(params)
         original = dict(params)
         who = f"{params.get('username') or ssh_lookup(params['host']).user}@{params['host']}"
@@ -409,62 +455,103 @@ class MainWindow(QMainWindow):
             site.save_passphrase, params.get("passphrase") or self.site_store.passphrase(site),
         )
 
-    def disconnect_session(self):
+    def disconnect_session(self) -> bool:
+        """Disconnect, after asking if transfers are still queued (they are cancelled). Returns True if disconnected."""
         if self.busy:
-            return
+            return False
+        active = self.queue.active_jobs()
+        if active and not self.confirm("Disconnect",
+                                       f"{len(active)} transfer(s) are still queued or running.\n\n"
+                                       f"Disconnect and cancel them?"):
+            return False
+        self.queue.cancel_all()
+        with self._transfer_lock:
+            if self._transfer_session is not None:
+                self._transfer_session.disconnect()
+                self._transfer_session = None
         self.session.disconnect()
         self.remote.clear()
         self._update_state()
+        return True
+
+    # ------------------------------------------------------------------ transfer queue
+
+    def _transfer_channel(self) -> RemoteSession:
+        """The SFTP channel transfers use (a second one on the same connection). Called from the queue thread."""
+        with self._transfer_lock:
+            channel = self._transfer_session
+            if channel is None or channel.client is not self.session.client or not channel.is_connected():
+                if channel is not None:
+                    channel.disconnect()
+                channel = self._transfer_session = self.session.open_channel()
+            return channel
+
+    def _ask_job_error(self, job: TransferJob, path: str, error: BaseException) -> str:
+        """Per-file error in a queued transfer: ask on the GUI thread (Retry/Skip/Skip all/Abort)."""
+        title = _TITLES.get(job.kind, "Transfer")
+        return self.gui.call(lambda: self.ask_transfer_error(title, path, error_text(error)))
+
+    def _enqueue(self, kind: str, sources: List[str], destination: str, run, front: bool = False,
+                 after: Optional[Callable[[TransferJob], None]] = None, label: str = "") -> TransferJob:
+        """Queue a transfer. ``after`` runs on the GUI thread once it has finished (in any way)."""
+        def finished(job: TransferJob) -> None:
+            if self._closing:
+                return
+            self._report_job(job)
+            if after is not None:
+                after(job)
+
+        job = TransferJob(kind, list(sources), destination, run, on_finished=finished, label=label)
+        return self.queue.add(job, front=front)
+
+    def _report_job(self, job: TransferJob) -> None:
+        title = _TITLES.get(job.kind, "Transfer")
+        what = self._describe(job.sources)
+        if job.status == CANCELLED:
+            copied = job.result.copied if isinstance(job.result, TransferResult) else 0
+            self.statusBar().showMessage(f"{title} {what}: cancelled after {copied} file(s)", 5000)
+        elif job.status == FAILED:
+            if isinstance(job.error, TransferAborted):
+                self.show_error(f"{title} stopped", f"{job.error.result.summary()}\n\nStopped at: {job.error}")
+            else:
+                self.show_error(f"{title} failed", error_text(job.error))
+        elif isinstance(job.result, TransferResult) and job.result.skipped:
+            self.show_error(f"{title} finished with errors", job.result.summary())
+        elif isinstance(job.result, TransferResult):
+            self.statusBar().showMessage(f"{title} {what} to {job.destination}: {job.result.copied} file(s) copied", 5000)
+        if job.kind == DOWNLOAD:
+            self.local.refresh()
+        elif self.session.is_connected():
+            self.remote.refresh()
+
+    def _on_job_changed(self, job: TransferJob) -> None:
+        if self._closing:
+            return
+        self.transfer_panel.update_job(job)
+        done, total, count = self.queue.overall_progress()
+        if count:
+            self.transfer_progress.setVisible(True)
+            self.transfer_progress.setValue(int(done * 1000 / total) if total else 0)
+            self.transfer_progress.setFormat(f"{count} transfer(s)  %p%")
+        else:
+            self.transfer_progress.setVisible(False)
+
+    def wait_for_transfers(self, timeout: float = 30.0) -> bool:
+        """Process events until the queue is idle and its results are shown (tests and scripts)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            if self.queue.is_idle():
+                for _ in range(5):  # deliver the queued "finished" notifications
+                    QCoreApplication.processEvents()
+                    time.sleep(0.005)
+                if self.queue.is_idle():
+                    self.remote.wait_idle()
+                    return True
+            time.sleep(0.005)
+        return False
 
     # ------------------------------------------------------------------ transfers
-
-    def _call(self, title: str, fn) -> Tuple[bool, object]:
-        """Run fn(worker) with a progress dialog. Returns (succeeded, result)."""
-        self.busy = True
-        try:
-            result, error = run_worker_modal(self, title, fn)
-        finally:
-            self.busy = False
-        if isinstance(error, TransferCancelled):
-            self.statusBar().showMessage(f"{title}: cancelled", 5000)
-            return False, None
-        if error is not None:
-            self.show_error(f"{title} failed", error_text(error))
-            return False, None
-        return True, result
-
-    def _run(self, title: str, fn) -> bool:
-        return self._call(title, fn)[0]
-
-    def _error_handler(self, worker, title: str):
-        """Per-file error callback for a transfer running in ``worker``: asks on the GUI thread."""
-        def on_error(path: str, error: BaseException) -> str:
-            return worker.call_in_gui(lambda: self.ask_transfer_error(title, path, error_text(error)))
-        return on_error
-
-    def _transfer(self, title: str, fn: Callable) -> Optional[TransferResult]:
-        """Run ``fn(worker, on_error)`` (an upload or download) and report how it went.
-
-        Returns the TransferResult, or None if it was cancelled, aborted or failed outright.
-        """
-        self.busy = True
-        try:
-            result, error = run_worker_modal(self, title, lambda w: fn(w, self._error_handler(w, title)))
-        finally:
-            self.busy = False
-        if isinstance(error, TransferCancelled):
-            copied = error.result.copied if error.result else 0
-            self.statusBar().showMessage(f"{title}: cancelled after {copied} file(s)", 5000)
-            return None
-        if isinstance(error, TransferAborted):
-            self.show_error(f"{title} stopped", f"{error.result.summary()}\n\nStopped at: {error}")
-            return None
-        if error is not None:
-            self.show_error(f"{title} failed", error_text(error))
-            return None
-        if result.skipped:
-            self.show_error(f"{title} finished with errors", result.summary())
-        return result
 
     def transfer_active(self):
         if self.active_panel is self.local:
@@ -496,6 +583,7 @@ class MainWindow(QMainWindow):
         return f"{len(paths)} items"
 
     def upload(self, paths: List[str], remote_dir: str, ask_target: bool = True) -> bool:
+        """Queue an upload. Returns True if it was queued."""
         if self.busy or not paths or not self._ensure_connected():
             return False
         if ask_target:
@@ -503,31 +591,23 @@ class MainWindow(QMainWindow):
             if not remote_dir:
                 return False
             remote_dir = self.remote.resolve(remote_dir.strip())
-        # Look at the target folder off the GUI thread; it can be slow on a bad link.
-        self.busy = True
-        try:
-            listing, error = run_worker_modal(self, "Checking remote folder",
-                                              lambda w: self.session.list_dir(remote_dir, resolve_links=False))
-        finally:
-            self.busy = False
-        if isinstance(error, TransferCancelled):
-            return False
-        if error is not None:
-            self.show_error("Upload failed", f"Cannot open remote directory '{remote_dir}':\n{error_text(error)}")
-            return False
-        existing = {e.name for e in listing}
-        conflicts = sorted({os.path.basename(p.rstrip(os.sep)) for p in paths} & existing)
-        if conflicts and not self._confirm_overwrite(conflicts):
-            return False
-        result = self._transfer("Uploading", lambda w, on_error: self.session.upload(
-            paths, remote_dir, w.report, w.cancel_event, on_error=on_error))
-        self.remote.refresh()
-        if result is not None:
-            self.statusBar().showMessage(f"Uploaded {self._describe(paths)} to {remote_dir} "
-                                         f"({result.copied} copied, {len(result.skipped)} skipped)", 5000)
-        return result is not None and not result.skipped
+
+        def run(job: TransferJob, ctx: JobContext):
+            channel = self._transfer_channel()
+            try:
+                existing = {e.name for e in channel.list_dir(remote_dir, resolve_links=False)}
+            except Exception as exc:  # noqa: BLE001
+                raise OSError(f"Cannot open remote directory '{remote_dir}':\n{error_text(exc)}") from exc
+            conflicts = sorted({os.path.basename(p.rstrip(os.sep)) for p in paths} & existing)
+            if conflicts and not self.gui.call(lambda: self._confirm_overwrite(conflicts)):
+                raise TransferCancelled()
+            return channel.upload(paths, remote_dir, ctx.progress, ctx.cancel_event, on_error=ctx.error_callback)
+
+        self._enqueue(UPLOAD, paths, remote_dir, run)
+        return True
 
     def download(self, paths: List[str], local_dir: str, ask_target: bool = True) -> bool:
+        """Queue a download. Returns True if it was queued."""
         if self.busy or not paths or not self._ensure_connected():
             return False
         if ask_target:
@@ -538,16 +618,17 @@ class MainWindow(QMainWindow):
         if not os.path.isdir(local_dir):
             self.show_error("Download failed", f"Local directory '{local_dir}' does not exist.")
             return False
-        conflicts = sorted(posixpath.basename(p) for p in paths if os.path.lexists(os.path.join(local_dir, posixpath.basename(p))))
-        if conflicts and not self._confirm_overwrite(conflicts):
-            return False
-        result = self._transfer("Downloading", lambda w, on_error: self.session.download(
-            paths, local_dir, w.report, w.cancel_event, on_error=on_error))
-        self.local.refresh()
-        if result is not None:
-            self.statusBar().showMessage(f"Downloaded {self._describe(paths)} to {local_dir} "
-                                         f"({result.copied} copied, {len(result.skipped)} skipped)", 5000)
-        return result is not None and not result.skipped
+
+        def run(job: TransferJob, ctx: JobContext):
+            conflicts = sorted(posixpath.basename(p) for p in paths
+                               if os.path.lexists(os.path.join(local_dir, posixpath.basename(p))))
+            if conflicts and not self.gui.call(lambda: self._confirm_overwrite(conflicts)):
+                raise TransferCancelled()
+            return self._transfer_channel().download(paths, local_dir, ctx.progress, ctx.cancel_event,
+                                                      on_error=ctx.error_callback)
+
+        self._enqueue(DOWNLOAD, paths, local_dir, run)
+        return True
 
     def _confirm_overwrite(self, names: List[str]) -> bool:
         shown = "\n".join(names[:10]) + ("\n..." if len(names) > 10 else "")
@@ -634,8 +715,8 @@ class MainWindow(QMainWindow):
                                 f"This cannot be undone: the server has no trash. "
                                 f"Folders are deleted with all their contents."):
                 return
-            self._run("Deleting", lambda w: self.session.delete(paths, w.cancel_event))
-            panel.refresh()
+            self._enqueue(DELETE, paths, self.remote.current_path,
+                          lambda job, ctx: self._transfer_channel().delete(paths, ctx.cancel_event))
             return
         if permanent:
             if not self.confirm("Confirm delete", f"Permanently delete {what} from the local side?\n"
@@ -706,28 +787,33 @@ class MainWindow(QMainWindow):
         tmp_dir = tempfile.mkdtemp(prefix="lxscp-edit-")
         self.edit_dirs.append(tmp_dir)
 
-        def work(w):
-            self.session.download([entry.path], tmp_dir, w.report, w.cancel_event)
-            return self.session.stat(entry.path)
+        def run(job, ctx):
+            channel = self._transfer_channel()
+            channel.download([entry.path], tmp_dir, ctx.progress, ctx.cancel_event)
+            return channel.stat(entry.path)
 
-        ok, remote = self._call("Downloading", work)
-        if not ok:
-            return
-        local_path = os.path.join(tmp_dir, entry.name)
-        self.edited[local_path] = entry.path
-        self.edit_mtimes[local_path] = os.path.getmtime(local_path)
-        self.edit_remote_state[local_path] = (remote.mtime, remote.size)
-        self.watcher.addPath(local_path)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(local_path))
-        self.statusBar().showMessage(
-            f"Editing {entry.name}: changes are uploaded to {entry.path} when you save", 8000)
+        def opened(job):
+            if job.status != DONE:
+                return
+            local_path = os.path.join(tmp_dir, entry.name)
+            self.edited[local_path] = entry.path
+            self.edit_mtimes[local_path] = os.path.getmtime(local_path)
+            self.edit_remote_state[local_path] = (job.result.mtime, job.result.size)
+            self.watcher.addPath(local_path)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(local_path))
+            self.statusBar().showMessage(
+                f"Editing {entry.name}: changes are uploaded to {entry.path} when you save", 8000)
+
+        # Opening a file is something the user waits for: put it before other transfers.
+        self._enqueue(DOWNLOAD, [entry.path], tmp_dir, run, front=True, after=opened,
+                      label=f"{entry.name} (opening for editing)")
 
     def _on_edited_file_changed(self, path: str):
         self._pending_uploads.add(path)
         self._edit_timer.start()
 
     def _upload_edited_files(self):
-        if self.busy:  # try again once the current operation is finished
+        if self.busy:  # connecting: try again afterwards
             self._edit_timer.start()
             return
         pending, self._pending_uploads = self._pending_uploads, set()
@@ -740,6 +826,12 @@ class MainWindow(QMainWindow):
                 self.watcher.addPath(local_path)
             if not os.path.exists(local_path):
                 continue
+            job = self._edit_jobs.get(local_path)
+            if job is not None and not job.finished:
+                # Still uploading the previous save: look again once that is done.
+                self._pending_uploads.add(local_path)
+                self._edit_timer.start()
+                continue
             mtime = os.path.getmtime(local_path)
             if mtime == self.edit_mtimes.get(local_path):
                 continue
@@ -749,45 +841,48 @@ class MainWindow(QMainWindow):
             self._save_edited_file(local_path, remote_path, mtime)
 
     def _save_edited_file(self, local_path: str, remote_path: str, mtime: float) -> None:
-        """Upload an edited file, first checking nobody changed the remote copy in the meantime."""
+        """Queue (at the front) the upload of an edited file, checking nobody changed the remote copy meanwhile."""
         target_dir = remote_parent(remote_path)
         known = self.edit_remote_state.get(local_path)
 
-        def work(w):
+        def run(job, ctx):
+            channel = self._transfer_channel()
             try:
-                current = self.session.stat(remote_path)
+                current = channel.stat(remote_path)
             except FileNotFoundError:
                 current = None
             if current is None or (known is not None and (current.mtime, current.size) != known):
-                choice = w.call_in_gui(lambda: self.ask_edit_conflict(remote_path, deleted=current is None))
+                choice = self.gui.call(lambda: self.ask_edit_conflict(remote_path, deleted=current is None))
                 if choice == CANCEL:
                     return CANCEL, None
                 if choice == RELOAD:
-                    self.session.download([remote_path], os.path.dirname(local_path), w.report, w.cancel_event)
-                    return RELOAD, self.session.stat(remote_path)
+                    channel.download([remote_path], os.path.dirname(local_path), ctx.progress, ctx.cancel_event)
+                    return RELOAD, channel.stat(remote_path)
             # The upload goes to a temporary file first and replaces the original only when complete.
-            self.session.upload([local_path], target_dir, w.report, w.cancel_event)
-            return OVERWRITE, self.session.stat(remote_path)
+            channel.upload([local_path], target_dir, ctx.progress, ctx.cancel_event)
+            return OVERWRITE, channel.stat(remote_path)
 
-        ok, outcome = self._call("Uploading", work)
-        if not ok:
-            return
-        action, remote = outcome
-        if action == CANCEL:
-            self.statusBar().showMessage(f"Not uploaded: {remote_path} changed on the server", 8000)
-            return
-        self.edit_remote_state[local_path] = (remote.mtime, remote.size)
-        if action == RELOAD:
-            self.edit_mtimes[local_path] = os.path.getmtime(local_path)
-            if local_path not in self.watcher.files():
-                self.watcher.addPath(local_path)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(local_path))
-            self.statusBar().showMessage(f"Reopened the server's version of {remote_path}", 8000)
-            return
-        self.edit_mtimes[local_path] = mtime
-        self.statusBar().showMessage(f"Uploaded {remote_path}", 5000)
-        if self.remote.current_path == target_dir:
-            self.remote.refresh()
+        def saved(job):
+            if job.status != DONE:
+                return
+            action, remote = job.result
+            if action == CANCEL:
+                self.statusBar().showMessage(f"Not uploaded: {remote_path} changed on the server", 8000)
+                return
+            self.edit_remote_state[local_path] = (remote.mtime, remote.size)
+            if action == RELOAD:
+                self.edit_mtimes[local_path] = os.path.getmtime(local_path)
+                if local_path not in self.watcher.files():
+                    self.watcher.addPath(local_path)
+                QDesktopServices.openUrl(QUrl.fromLocalFile(local_path))
+                self.statusBar().showMessage(f"Reopened the server's version of {remote_path}", 8000)
+                return
+            self.edit_mtimes[local_path] = mtime
+            self.statusBar().showMessage(f"Uploaded {remote_path}", 5000)
+
+        self._edit_jobs[local_path] = self._enqueue(
+            UPLOAD, [local_path], target_dir, run, front=True, after=saved,
+            label=f"{posixpath.basename(remote_path)} (saving edited file)")
 
     # ------------------------------------------------------------------ shutdown
 
@@ -795,10 +890,22 @@ class MainWindow(QMainWindow):
         if self.busy:
             event.ignore()
             return
+        active = self.queue.active_jobs()
+        if active and not self.confirm("Transfers in progress",
+                                       f"{len(active)} transfer(s) are still queued or running.\n\n"
+                                       f"Quit anyway? They will be cancelled."):
+            event.ignore()
+            return
+        self._closing = True
+        self.queue.cancel_all()
         self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("window_state", self.saveState())
         if self.local.current_path:
             self.settings.setValue("local_dir", self.local.current_path)
+        if self._transfer_session is not None:
+            self._transfer_session.disconnect()
         self.session.disconnect()
+        self.queue.close(timeout=5.0)
         self.remote.shutdown()
         for path in self.edit_dirs:
             shutil.rmtree(path, ignore_errors=True)

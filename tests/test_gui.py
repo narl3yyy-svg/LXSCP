@@ -1,8 +1,10 @@
 import os
+import time
 
 import pytest
 from PyQt6.QtCore import QItemSelectionModel, QMimeData, Qt, QUrl
 from PyQt6.QtGui import QKeySequence
+from PyQt6.QtWidgets import QApplication
 
 from lxscp import __version__
 from lxscp.app import MainWindow, main
@@ -148,6 +150,7 @@ def test_upload_download_rename_delete(window, sftp_server, local_root, remote_r
     select(window.local, "docs", "notes.txt")
     window._set_active(window.local)
     window.transfer_active()
+    window.wait_for_transfers()
     assert (remote_root / "docs" / "a.txt").read_text() == "A"
     assert (remote_root / "notes.txt").read_text() == "notes"
     assert names(window.remote) == ["docs", "notes.txt"]  # remote root has no ".."
@@ -156,7 +159,9 @@ def test_upload_download_rename_delete(window, sftp_server, local_root, remote_r
     (local_root / "notes.txt").write_text("changed")
     select(window.local, "notes.txt")
     window.answers = [False]
-    assert not window.upload_selected() and (remote_root / "notes.txt").read_text() == "notes"
+    window.upload_selected()
+    window.wait_for_transfers()
+    assert (remote_root / "notes.txt").read_text() == "notes"
 
     # Create folder, rename, download
     window._set_active(window.remote)
@@ -174,6 +179,7 @@ def test_upload_download_rename_delete(window, sftp_server, local_root, remote_r
     window.local.refresh()
     select(window.remote, "renamed.txt", "docs")
     window.transfer_active()
+    window.wait_for_transfers()
     assert (local_root / "renamed.txt").read_text() == "notes"
     assert (local_root / "docs" / "a.txt").read_text() == "A"
     assert "renamed.txt" in names(window.local)
@@ -181,6 +187,7 @@ def test_upload_download_rename_delete(window, sftp_server, local_root, remote_r
     # Delete on the remote side (confirm "yes")
     select(window.remote, "docs", "renamed.txt", "backup")
     window.delete_selected()
+    window.wait_for_transfers()
     assert os.listdir(remote_root) == []
     assert names(window.remote) == []
 
@@ -224,6 +231,7 @@ def test_drag_and_drop_mime(window, sftp_server, local_root, remote_root):
     assert not window.local.tree._accepts(mime)  # can't drop onto the same side
     side, paths = FileTree.decode(mime)
     window.remote.tree.files_dropped.emit(paths, side, "")
+    window.wait_for_transfers()
     assert (remote_root / "drag.txt").read_text() == "dragged"
 
     external = QMimeData()
@@ -278,6 +286,7 @@ def test_edit_remote_file_uploads_on_save(window, sftp_server, remote_root, monk
     select(window.remote, "config.ini")
     window._set_active(window.remote)
     window.edit_focused()
+    window.wait_for_transfers()
     assert len(opened) == 1 and open(opened[0]).read() == "a=1\n"
 
     with open(opened[0], "w") as fh:
@@ -285,6 +294,7 @@ def test_edit_remote_file_uploads_on_save(window, sftp_server, remote_root, monk
     os.utime(opened[0], (2_000_000_000, 2_000_000_000))
     window._on_edited_file_changed(opened[0])
     window._upload_edited_files()
+    window.wait_for_transfers()
     assert (remote_root / "config.ini").read_text() == "a=2\n"
     tmp_dir = os.path.dirname(opened[0])
     window.close()
@@ -442,6 +452,7 @@ def _open_for_edit(window, sftp_server, remote_root, monkeypatch, opened):
     select(window.remote, "config.ini")
     window._set_active(window.remote)
     window.edit_focused()
+    window.wait_for_transfers()
     assert len(opened) == 1
     return opened[0]
 
@@ -467,6 +478,7 @@ def test_edit_conflict_prompt(window, sftp_server, remote_root, monkeypatch, ans
     _save_local(local, "mine=1\n")
     window._on_edited_file_changed(local)
     window._upload_edited_files()
+    window.wait_for_transfers()
     assert asked == [("/config.ini", False)]
     remote_text = (remote_root / "config.ini").read_text()
     if answer == "overwrite":
@@ -489,6 +501,7 @@ def test_edit_without_conflict_does_not_ask_and_tracks_state(window, sftp_server
         os.utime(local, (stamp, stamp))
         window._on_edited_file_changed(local)
         window._upload_edited_files()
+        window.wait_for_transfers()
         assert (remote_root / "config.ini").read_text() == text  # second save: state was updated
 
 
@@ -501,6 +514,7 @@ def test_edit_remote_deleted_asks(window, sftp_server, remote_root, monkeypatch)
     _save_local(local, "back\n")
     window._on_edited_file_changed(local)
     window._upload_edited_files()
+    window.wait_for_transfers()
     assert asked == [True] and (remote_root / "config.ini").read_text() == "back\n"
 
 
@@ -553,6 +567,7 @@ def test_remote_delete_says_permanent(window, sftp_server, remote_root):
     seen = []
     window.confirm = lambda title, text: seen.append(text) or True
     window.delete_selected()
+    window.wait_for_transfers()
     assert "Permanently" in seen[0] and "cannot be undone" in seen[0]
     assert not (remote_root / "f.txt").exists()
 
@@ -566,7 +581,8 @@ def test_batch_upload_skip_shows_summary(window, sftp_server, local_root, remote
     asked = []
     monkeypatch.setattr(window, "ask_transfer_error", lambda title, path, msg: asked.append(path) or "skip")
     window.answers = [True]  # overwrite prompt for b.txt
-    assert not window.upload([str(local_root / n) for n in ("a.txt", "b.txt", "c.txt")], "/", ask_target=False)
+    assert window.upload([str(local_root / n) for n in ("a.txt", "b.txt", "c.txt")], "/", ask_target=False)
+    window.wait_for_transfers()
     assert asked == [str(local_root / "b.txt")]
     assert (remote_root / "c.txt").read_text() == "c.txt"  # carried on after the failure
     title, text = window.errors[-1]
@@ -593,3 +609,129 @@ def test_remote_symlinks_are_resolved_after_first_paint(window, sftp_server, rem
     entries = {e.name: e for e in window.remote._entries}
     assert entries["link"].is_dir and not entries["link"].link_pending
     assert names(window.remote) == ["link", "real"]  # sorted as a folder once resolved
+
+
+# -- Phase 3: background transfer queue ----------------------------------------------------
+
+
+def _blocking_job(window, gate, started):
+    """Queue a job that holds the transfer channel until ``gate`` is set."""
+    from lxscp.core import TransferResult
+    from lxscp.transfers import UPLOAD
+
+    def run(job, ctx):
+        window._transfer_channel()
+        started.set()
+        while not gate.is_set():
+            ctx.progress(1, 2, "x")
+            time.sleep(0.01)
+        return TransferResult(copied=1, total=1)
+
+    return window._enqueue(UPLOAD, ["/blocker"], "/", run)
+
+
+def _wait(event, window):
+    deadline = time.monotonic() + 5
+    while not event.is_set() and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.005)
+    assert event.is_set()
+
+
+def test_browsing_while_a_transfer_runs(window, sftp_server, remote_root):
+    import threading
+
+    (remote_root / "elsewhere").mkdir()
+    (remote_root / "elsewhere" / "x.txt").write_text("x")
+    assert connect(window, sftp_server)
+    gate, started = threading.Event(), threading.Event()
+    job = _blocking_job(window, gate, started)
+    _wait(started, window)
+    # The transfer has its own SFTP channel, so the panel can still list folders.
+    assert window._transfer_session.sftp is not window.session.sftp
+    window.remote.navigate("/elsewhere")
+    settle(window.remote)
+    assert window.remote.current_path == "/elsewhere" and names(window.remote) == ["..", "x.txt"]
+    assert window.transfer_progress.isVisible()
+    gate.set()
+    window.wait_for_transfers()
+    assert job.status == "Done" and not window.transfer_progress.isVisible()
+
+
+def test_queue_panel_rows_and_clear(window, sftp_server, local_root, remote_root):
+    (local_root / "f.txt").write_text("hello")
+    assert connect(window, sftp_server)
+    window.upload([str(local_root / "f.txt")], "/", ask_target=False)
+    window.wait_for_transfers()
+    job = window.queue.jobs[-1]
+    direction, what, _progress, _speed, status = window.transfer_panel.row_texts(job)
+    assert direction == "↑ Upload" and what == "f.txt → /" and status == "Done"
+    assert window.transfer_panel.clear_button.isEnabled()
+    window.transfer_panel.clear_completed()
+    assert window.queue.jobs == [] and window.transfer_panel.tree.topLevelItemCount() == 0
+    assert (remote_root / "f.txt").read_text() == "hello"
+
+
+def test_failed_job_can_be_retried_from_the_panel(window, sftp_server, local_root, remote_root):
+    (local_root / "f.txt").write_text("v1")
+    assert connect(window, sftp_server)
+    window.upload([str(local_root / "f.txt")], "/missing-dir", ask_target=False)
+    window.wait_for_transfers()
+    job = window.queue.jobs[-1]
+    assert job.status == "Failed" and window.errors[-1][0] == "Uploading failed"
+    (remote_root / "missing-dir").mkdir()
+    window.transfer_panel.tree.topLevelItem(0).setSelected(True)
+    assert window.transfer_panel.retry_button.isEnabled()
+    window.transfer_panel.retry_button.click()
+    window.wait_for_transfers()
+    assert job.status == "Done" and (remote_root / "missing-dir" / "f.txt").read_text() == "v1"
+
+
+def test_close_with_queued_transfers_asks(window, sftp_server):
+    import threading
+
+    assert connect(window, sftp_server)
+    gate, started = threading.Event(), threading.Event()
+    job = _blocking_job(window, gate, started)
+    _wait(started, window)
+    window.answers = [False]
+    assert not window.close()
+    assert window.isVisible() and job.status == "Running"
+    window.answers = [True]
+    assert window.close()
+    assert job.status == "Cancelled"
+
+
+def test_disconnect_with_queued_transfers_asks_and_cancels(window, sftp_server):
+    import threading
+
+    assert connect(window, sftp_server)
+    gate, started = threading.Event(), threading.Event()
+    job = _blocking_job(window, gate, started)
+    _wait(started, window)
+    window.answers = [False]
+    assert not window.disconnect_session() and window.session.is_connected()
+    window.answers = [True]
+    assert window.disconnect_session() and not window.session.is_connected()
+    window.wait_for_transfers()
+    assert job.status in ("Cancelled", "Failed")
+
+
+def test_edit_save_jumps_the_queue(window, sftp_server, remote_root, local_root, monkeypatch):
+    import threading
+
+    opened = []
+    local = _open_for_edit(window, sftp_server, remote_root, monkeypatch, opened)
+    gate, started = threading.Event(), threading.Event()
+    _blocking_job(window, gate, started)
+    _wait(started, window)
+    (local_root / "big.txt").write_text("queued normally")
+    window.upload([str(local_root / "big.txt")], "/", ask_target=False)
+    _save_local(local, "edited\n")
+    window._on_edited_file_changed(local)
+    window._upload_edited_files()
+    waiting = [j.label or j.sources[0] for j in window.queue.jobs if j.status == "Queued"]
+    assert waiting[0].startswith("config.ini (saving") and waiting[1].endswith("big.txt")
+    gate.set()
+    window.wait_for_transfers()
+    assert (remote_root / "config.ini").read_text() == "edited\n"

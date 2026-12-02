@@ -375,6 +375,7 @@ class RemoteSession:
         self.username = ""
         self.jump_hosts: List[str] = []  # ProxyJump hops, "[user@]host[:port]"
         self.home = "/"
+        self._owns_client = True  # False for a second channel made by open_channel()
 
     # -- connection -------------------------------------------------------
 
@@ -452,6 +453,22 @@ class RemoteSession:
         self.jump_hosts = [str(hop) for hop in target.proxy_jump]
         self.home = home or "/"
 
+    def open_channel(self) -> "RemoteSession":
+        """A second SFTP channel on the same SSH connection, e.g. so transfers don't hold up browsing.
+
+        Closing it (``disconnect``) closes only that channel.
+        """
+        with self.lock:
+            if self.client is None:
+                raise RuntimeError("Not connected to a server.")
+            other = RemoteSession(self.known_hosts_path, self.ssh_config_path)
+            other.client = self.client
+            other._owns_client = False
+            other.host, other.hostname, other.port, other.username = self.host, self.hostname, self.port, self.username
+            other.jump_hosts, other.home = list(self.jump_hosts), self.home
+        other.sftp = other.client.open_sftp()
+        return other
+
     def is_connected(self) -> bool:
         if self.sftp is None or self.client is None:
             return False
@@ -460,7 +477,8 @@ class RemoteSession:
 
     def disconnect(self) -> None:
         # Close the final connection first, then the jump hosts it was tunnelled through.
-        for closer in (self.sftp, self.client, *reversed(self._jump_clients)):
+        closers = (self.sftp, self.client, *reversed(self._jump_clients)) if self._owns_client else (self.sftp,)
+        for closer in closers:
             if closer is not None:
                 try:
                     closer.close()

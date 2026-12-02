@@ -17,7 +17,11 @@ between them over SSH/SFTP.
 - The login dialog reopens on the last site you used, with its saved password/passphrase filled in
 - Host key verification: unknown keys show the SHA256 fingerprint and must be accepted;
   changed keys are refused (keys from `~/.ssh/known_hosts` are trusted automatically)
-- Upload / download of files and whole folders, with a progress dialog, speed, and **Cancel**
+- Upload / download of files and whole folders in a **background transfer queue**: keep browsing while
+  files copy. The *Transfers* panel at the bottom shows each job's progress, speed and status, with
+  **Pause**, **Resume**, **Cancel**, **Retry** and **Clear completed**; the status bar shows the overall
+  progress. Transfers use their own SFTP channel, run one at a time, and saving an edited file jumps
+  to the front of the queue. *View > Transfers* shows or hides the panel
 - **Safe transfers**: files are written to a temporary `.name.lxscp-part` file and only moved over the
   target once complete, so a dropped connection or a full disk never leaves a half-written file behind.
   Overwriting a file keeps its permissions
@@ -26,6 +30,7 @@ between them over SSH/SFTP.
 - Drag & drop between the panels, and from your file manager onto the remote panel
 - Overwrite confirmation; timestamps are preserved
 - Rename, delete (recursive), create folder, properties with **chmod** (checkboxes or octal)
+- Quitting or disconnecting while transfers are queued asks first, then cancels them
 - Local deletes go to the **trash**; `Shift+Delete` deletes permanently. Remote deletes are always
   permanent (servers have no trash) and the confirmation says so
 - **Edit remote files**: opens a copy in your default application and uploads it back every time you save.
