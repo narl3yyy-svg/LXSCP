@@ -335,3 +335,150 @@ def test_list_dir_lazy_links(session, remote_root):
     assert entries["dirlink"].is_dir and not entries["dirlink"].link_pending
     assert entries["filelink"].size == 5
     assert session.stat("/f.txt").size == 5
+
+
+# -- Phase 4: per-file conflicts and resume -------------------------------------------------
+
+
+def _answer(*answers):
+    """An on_conflict callback that replays answers and records what it was asked."""
+    asked = []
+    queue = list(answers)
+
+    def on_conflict(conflict):
+        asked.append(conflict)
+        return queue.pop(0)
+
+    on_conflict.asked = asked
+    return on_conflict
+
+
+def test_conflict_shows_both_sides(session, local_root, remote_root):
+    from lxscp.core import SKIP_EXISTING
+
+    (local_root / "f.txt").write_text("new content")
+    os.utime(local_root / "f.txt", (1_700_000_000, 1_700_000_000))
+    (remote_root / "f.txt").write_text("old")
+    os.utime(remote_root / "f.txt", (1_600_000_000, 1_600_000_000))
+    ask = _answer((SKIP_EXISTING, False))
+    result = session.upload([str(local_root / "f.txt")], "/", on_conflict=ask)
+    c = ask.asked[0]
+    assert (c.source_size, c.target_size, int(c.source_mtime), int(c.target_mtime)) == (11, 3, 1_700_000_000, 1_600_000_000)
+    assert c.target == "/f.txt" and c.can_resume
+    assert result.copied == 0 and result.skipped == []
+    assert result.left_alone == [(str(local_root / "f.txt"), "already exists (skipped)")]
+    assert result.summary() == "0 copied, 1 skipped"
+    assert (remote_root / "f.txt").read_text() == "old"
+
+
+def test_conflict_apply_to_all_and_folder_merge(session, local_root, remote_root):
+    from lxscp.core import OVERWRITE
+
+    (local_root / "dir" / "sub").mkdir(parents=True)
+    for rel in ("dir/a.txt", "dir/sub/b.txt", "dir/new.txt"):
+        (local_root / rel).write_text("local " + rel)
+    (remote_root / "dir" / "sub").mkdir(parents=True)
+    (remote_root / "dir" / "a.txt").write_text("remote a")
+    (remote_root / "dir" / "sub" / "b.txt").write_text("remote b")
+    (remote_root / "dir" / "keep.txt").write_text("keep")
+    ask = _answer((OVERWRITE, True))
+    result = session.upload([str(local_root / "dir")], "/", on_conflict=ask)
+    assert len(ask.asked) == 1  # asked once (about a file inside the folder), then applied to all
+    assert result.copied == 3
+    assert (remote_root / "dir" / "sub" / "b.txt").read_text() == "local dir/sub/b.txt"
+    assert (remote_root / "dir" / "keep.txt").read_text() == "keep"  # folders are merged
+
+
+def test_overwrite_if_newer(session, local_root, remote_root):
+    from lxscp.core import OVERWRITE_IF_NEWER
+
+    for name, local_time, remote_time in (("newer.txt", 2_000, 1_000), ("older.txt", 1_000, 2_000)):
+        (local_root / name).write_text("local")
+        os.utime(local_root / name, (local_time, local_time))
+        (remote_root / name).write_text("remote")
+        os.utime(remote_root / name, (remote_time, remote_time))
+    result = session.upload([str(local_root / "newer.txt"), str(local_root / "older.txt")], "/",
+                            on_conflict=_answer((OVERWRITE_IF_NEWER, True)))
+    assert (remote_root / "newer.txt").read_text() == "local"
+    assert (remote_root / "older.txt").read_text() == "remote"
+    assert result.copied == 1 and len(result.left_alone) == 1
+
+
+def test_rename_keeps_both(session, local_root, remote_root, tmp_path):
+    from lxscp.core import RENAME
+
+    (local_root / "report.txt").write_text("v3")
+    (remote_root / "report.txt").write_text("v1")
+    (remote_root / "report (1).txt").write_text("v2")
+    session.upload([str(local_root / "report.txt")], "/", on_conflict=_answer((RENAME, False)))
+    assert (remote_root / "report (2).txt").read_text() == "v3"
+    assert (remote_root / "report.txt").read_text() == "v1"
+
+    dest = tmp_path / "dl"
+    dest.mkdir()
+    (dest / "report.txt").write_text("mine")
+    session.download(["/report.txt"], str(dest), on_conflict=_answer((RENAME, False)))
+    assert (dest / "report (1).txt").read_text() == "v1" and (dest / "report.txt").read_text() == "mine"
+
+
+def test_resume_upload_appends_only_the_rest(session, local_root, remote_root):
+    from lxscp.core import RESUME
+
+    data = os.urandom(1_000_000)
+    (local_root / "big.bin").write_bytes(data)
+    (remote_root / "big.bin").write_bytes(data[:300_000])
+    calls = []
+    result = session.upload([str(local_root / "big.bin")], "/", progress=lambda d, t, n: calls.append(d),
+                            on_conflict=_answer((RESUME, False)))
+    assert result.copied == 1 and (remote_root / "big.bin").read_bytes() == data
+    assert min(c for c in calls if c > 0) >= 300_000  # started from the existing size
+    assert [p for p in os.listdir(remote_root) if "lxscp" in p] == []
+
+
+def test_resume_download_appends_only_the_rest(session, remote_root, tmp_path):
+    from lxscp.core import RESUME
+
+    data = os.urandom(1_000_000)
+    (remote_root / "big.bin").write_bytes(data)
+    os.utime(remote_root / "big.bin", (1_600_000_000, 1_600_000_000))
+    dest = tmp_path / "dl"
+    dest.mkdir()
+    (dest / "big.bin").write_bytes(data[:250_000])
+    session.download(["/big.bin"], str(dest), on_conflict=_answer((RESUME, False)))
+    assert (dest / "big.bin").read_bytes() == data
+    assert int(os.path.getmtime(dest / "big.bin")) == 1_600_000_000
+
+
+def test_resume_all_on_complete_or_bigger_targets(session, local_root, remote_root):
+    from lxscp.core import RESUME
+
+    (local_root / "same.txt").write_text("12345")
+    (remote_root / "same.txt").write_text("abcde")  # same size: treated as already complete
+    (local_root / "small.txt").write_text("12")
+    (remote_root / "small.txt").write_text("much longer")  # bigger: can't be a prefix, start over
+    ask = _answer((RESUME, True))
+    result = session.upload([str(local_root / "same.txt"), str(local_root / "small.txt")], "/", on_conflict=ask)
+    assert (remote_root / "same.txt").read_text() == "abcde"
+    assert (remote_root / "small.txt").read_text() == "12"
+    assert result.copied == 1 and result.left_alone[0][1] == "already complete (skipped)"
+
+
+def test_conflict_cancel_stops_the_transfer(session, local_root, remote_root):
+    from lxscp.core import CANCEL_TRANSFER
+
+    (local_root / "a.txt").write_text("a")
+    (local_root / "b.txt").write_text("b")
+    (remote_root / "a.txt").write_text("old")
+    with pytest.raises(TransferCancelled):
+        session.upload([str(local_root / "a.txt"), str(local_root / "b.txt")], "/",
+                       on_conflict=_answer((CANCEL_TRANSFER, True)))
+    assert not (remote_root / "b.txt").exists()
+
+
+def test_unique_name():
+    from lxscp.core import unique_name
+
+    taken = {"a (1).txt"}
+    assert unique_name("a.txt", taken.__contains__) == "a (2).txt"
+    assert unique_name(".bashrc", lambda n: False) == ".bashrc (1)"
+    assert unique_name("archive", lambda n: False) == "archive (1)"

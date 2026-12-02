@@ -97,8 +97,8 @@ class TransferJob:
         """A short status text: the error, or what was skipped."""
         if self.status == FAILED and self.error is not None:
             return error_text(self.error)
-        if isinstance(self.result, TransferResult) and self.result.skipped:
-            return f"{self.result.copied} copied, {len(self.result.skipped)} skipped"
+        if isinstance(self.result, TransferResult) and (self.result.skipped or self.result.left_alone):
+            return self.result.summary().split(".")[0]
         return ""
 
     def _reset(self) -> None:

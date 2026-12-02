@@ -33,6 +33,8 @@ from PyQt6.QtWidgets import (
 from lxscp import __version__
 from lxscp.core import (
     ABORT,
+    CANCEL_TRANSFER,
+    Conflict,
     RETRY,
     SKIP,
     SKIP_ALL,
@@ -48,7 +50,7 @@ from lxscp.core import (
     remote_parent,
     trust_host_key,
 )
-from lxscp.dialogs import GuiCaller, LoginDialog, PropertiesDialog, run_worker_modal
+from lxscp.dialogs import ConflictDialog, GuiCaller, LoginDialog, PropertiesDialog, run_worker_modal
 from lxscp.panels import FilePanel, LocalPanel, RemotePanel
 from lxscp.queue_panel import QueueSignals, TransferPanel
 from lxscp.sites import SiteStore
@@ -332,6 +334,17 @@ class MainWindow(QMainWindow):
                                [(RETRY, "Retry"), (SKIP, "Skip"), (SKIP_ALL, "Skip all"), (ABORT, "Abort")],
                                QMessageBox.Icon.Warning)
 
+    def ask_conflict(self, conflict: Conflict, upload: bool) -> Tuple[str, bool]:
+        """A file exists at the target: (action, apply to all remaining). Closing the dialog cancels."""
+        dialog = ConflictDialog(conflict, upload, self)
+        if not dialog.exec():
+            return CANCEL_TRANSFER, False
+        return dialog.result_choice()
+
+    def _conflict_handler(self, upload: bool):
+        """on_conflict callback for a transfer running in the queue thread: asks on the GUI thread."""
+        return lambda conflict: self.gui.call(lambda: self.ask_conflict(conflict, upload))
+
     def ask_edit_conflict(self, remote_path: str, deleted: bool) -> str:
         """The remote copy of an edited file changed meanwhile: OVERWRITE, RELOAD or CANCEL."""
         if deleted:
@@ -518,7 +531,9 @@ class MainWindow(QMainWindow):
         elif isinstance(job.result, TransferResult) and job.result.skipped:
             self.show_error(f"{title} finished with errors", job.result.summary())
         elif isinstance(job.result, TransferResult):
-            self.statusBar().showMessage(f"{title} {what} to {job.destination}: {job.result.copied} file(s) copied", 5000)
+            left = f", {len(job.result.left_alone)} left as they were" if job.result.left_alone else ""
+            self.statusBar().showMessage(
+                f"{title} {what} to {job.destination}: {job.result.copied} file(s) copied{left}", 5000)
         if job.kind == DOWNLOAD:
             self.local.refresh()
         elif self.session.is_connected():
@@ -595,13 +610,12 @@ class MainWindow(QMainWindow):
         def run(job: TransferJob, ctx: JobContext):
             channel = self._transfer_channel()
             try:
-                existing = {e.name for e in channel.list_dir(remote_dir, resolve_links=False)}
+                channel.stat(remote_dir)
             except Exception as exc:  # noqa: BLE001
                 raise OSError(f"Cannot open remote directory '{remote_dir}':\n{error_text(exc)}") from exc
-            conflicts = sorted({os.path.basename(p.rstrip(os.sep)) for p in paths} & existing)
-            if conflicts and not self.gui.call(lambda: self._confirm_overwrite(conflicts)):
-                raise TransferCancelled()
-            return channel.upload(paths, remote_dir, ctx.progress, ctx.cancel_event, on_error=ctx.error_callback)
+            # Folders are merged; each existing file is asked about (ConflictDialog).
+            return channel.upload(paths, remote_dir, ctx.progress, ctx.cancel_event,
+                                  on_error=ctx.error_callback, on_conflict=self._conflict_handler(True))
 
         self._enqueue(UPLOAD, paths, remote_dir, run)
         return True
@@ -620,21 +634,12 @@ class MainWindow(QMainWindow):
             return False
 
         def run(job: TransferJob, ctx: JobContext):
-            conflicts = sorted(posixpath.basename(p) for p in paths
-                               if os.path.lexists(os.path.join(local_dir, posixpath.basename(p))))
-            if conflicts and not self.gui.call(lambda: self._confirm_overwrite(conflicts)):
-                raise TransferCancelled()
             return self._transfer_channel().download(paths, local_dir, ctx.progress, ctx.cancel_event,
-                                                      on_error=ctx.error_callback)
+                                                      on_error=ctx.error_callback,
+                                                      on_conflict=self._conflict_handler(False))
 
         self._enqueue(DOWNLOAD, paths, local_dir, run)
         return True
-
-    def _confirm_overwrite(self, names: List[str]) -> bool:
-        shown = "\n".join(names[:10]) + ("\n..." if len(names) > 10 else "")
-        return self.confirm("Confirm overwrite",
-                            f"The following item(s) already exist in the target directory:\n\n{shown}\n\n"
-                            f"Overwrite them? (Folders are merged.)")
 
     # ------------------------------------------------------------------ file commands
 

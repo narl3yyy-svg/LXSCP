@@ -32,7 +32,19 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from lxscp.core import FileEntry, format_permissions, format_size, format_timestamp
+from lxscp.core import (
+    CANCEL_TRANSFER,
+    OVERWRITE,
+    OVERWRITE_IF_NEWER,
+    RENAME,
+    RESUME,
+    SKIP_EXISTING,
+    Conflict,
+    FileEntry,
+    format_permissions,
+    format_size,
+    format_timestamp,
+)
 from lxscp.sites import Site, SiteStore
 from lxscp.sshconfig import lookup
 
@@ -500,6 +512,65 @@ class PropertiesDialog(QDialog):
             cb.setChecked(bool(value & bit))
             cb.blockSignals(False)
         self.rights.setText(format_permissions(stat.S_IFREG | self.mode()))
+
+
+class ConflictDialog(QDialog):
+    """A file already exists at the target: show both sides and ask what to do."""
+
+    def __init__(self, conflict: Conflict, upload: bool, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("File already exists")
+        self.conflict = conflict
+        self.choice = CANCEL_TRANSFER
+        layout = QVBoxLayout(self)
+        name = os.path.basename(conflict.target.rstrip("/"))
+        intro = QLabel(f"<b>{name}</b> already exists in the target folder.")
+        intro.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(intro)
+
+        grid = QGridLayout()
+        source_side, target_side = ("local", "remote") if upload else ("remote", "local")
+        grid.addWidget(QLabel(""), 0, 0)
+        grid.addWidget(QLabel(f"<b>New ({source_side})</b>"), 0, 1)
+        grid.addWidget(QLabel(f"<b>Existing ({target_side})</b>"), 0, 2)
+        grid.addWidget(QLabel("Size:"), 1, 0)
+        grid.addWidget(QLabel(f"{format_size(conflict.source_size)} ({conflict.source_size:,} bytes)"), 1, 1)
+        grid.addWidget(QLabel(f"{format_size(conflict.target_size)} ({conflict.target_size:,} bytes)"), 1, 2)
+        grid.addWidget(QLabel("Modified:"), 2, 0)
+        grid.addWidget(QLabel(format_timestamp(conflict.source_mtime) or "unknown"), 2, 1)
+        grid.addWidget(QLabel(format_timestamp(conflict.target_mtime) or "unknown"), 2, 2)
+        layout.addLayout(grid)
+
+        self.apply_all = QCheckBox("Apply to all remaining")
+        self.buttons = {}
+        row = QHBoxLayout()
+        for action, text, tip in (
+            (OVERWRITE, "Overwrite", "Replace the existing file"),
+            (OVERWRITE_IF_NEWER, "Overwrite if newer", "Replace it only if the new file is more recent"),
+            (RESUME, "Resume", "Continue a partial copy: append what is missing (judged by size)"),
+            (RENAME, "Rename", "Keep both: the new file gets a name like 'name (1).txt'"),
+            (SKIP_EXISTING, "Skip", "Leave the existing file alone"),
+            (CANCEL_TRANSFER, "Cancel", "Stop this transfer"),
+        ):
+            button = QPushButton(text)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _checked=False, a=action: self._choose(a))
+            row.addWidget(button)
+            self.buttons[action] = button
+        if not conflict.can_resume:
+            self.buttons[RESUME].setEnabled(False)
+            self.buttons[RESUME].setToolTip("Only possible when the existing file is smaller than the new one")
+        self.buttons[OVERWRITE].setDefault(True)
+        layout.addWidget(self.apply_all)
+        layout.addLayout(row)
+
+    def _choose(self, action: str) -> None:
+        self.choice = action
+        self.accept()
+
+    def result_choice(self):
+        """(action, apply to all remaining)."""
+        return self.choice, self.apply_all.isChecked() and self.choice != CANCEL_TRANSFER
 
 
 def run_worker_modal(parent: QWidget, title: str, fn: Callable[[Worker], object]):

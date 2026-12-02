@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import functools
 import hashlib
+import itertools
 import os
 import posixpath
 import pwd
@@ -29,6 +30,31 @@ RETRY, SKIP, SKIP_ALL, ABORT = "retry", "skip", "skip_all", "abort"
 ErrorCallback = Callable[[str, BaseException], str]
 
 PART_SUFFIX = ".lxscp-part"
+
+# What to do when a file already exists at the target (see ConflictCallback).
+OVERWRITE, SKIP_EXISTING, OVERWRITE_IF_NEWER, RESUME, RENAME, CANCEL_TRANSFER = (
+    "overwrite", "skip", "newer", "resume", "rename", "cancel")
+
+
+@dataclass
+class Conflict:
+    """A file that already exists where a transfer wants to write."""
+
+    source: str
+    target: str
+    source_size: int
+    source_mtime: Optional[float]
+    target_size: int
+    target_mtime: Optional[float]
+
+    @property
+    def can_resume(self) -> bool:
+        """Resuming is offered when the target is smaller than the source (judged by size only)."""
+        return self.target_size < self.source_size
+
+
+# conflict -> (one of OVERWRITE ... CANCEL_TRANSFER, apply to all remaining conflicts)
+ConflictCallback = Callable[[Conflict], Tuple[str, bool]]
 
 
 def config_dir() -> str:
@@ -248,11 +274,12 @@ class TransferResult:
     """Outcome of an upload or download batch."""
 
     copied: int = 0
-    skipped: List[Tuple[str, str]] = field(default_factory=list)  # (path, error message)
+    skipped: List[Tuple[str, str]] = field(default_factory=list)  # failed and skipped: (path, error message)
     total: int = 0  # files planned
+    left_alone: List[Tuple[str, str]] = field(default_factory=list)  # existed; skipped by choice: (path, reason)
 
     def summary(self) -> str:
-        text = f"{self.copied} copied, {len(self.skipped)} skipped"
+        text = f"{self.copied} copied, {len(self.skipped) + len(self.left_alone)} skipped"
         if self.skipped:
             shown = [f"{path}: {message}" for path, message in self.skipped[:10]]
             if len(self.skipped) > 10:
@@ -614,12 +641,15 @@ class RemoteSession:
         cancel_event: Optional[threading.Event] = None,
         preserve_times: bool = True,
         on_error: Optional[ErrorCallback] = None,
+        on_conflict: Optional[ConflictCallback] = None,
     ) -> TransferResult:
         """Upload files/folders into ``remote_dir``.
 
         Every file is written to a temporary ``.<name>.lxscp-part`` sibling first and only
         moved over the target once it is complete, so a failed or cancelled upload never
         leaves a truncated file behind. Without ``on_error`` the first error is raised.
+        ``on_conflict`` decides about each file that already exists (folders are merged);
+        without it existing files are overwritten.
         """
         sftp = self._require()
         remote_dir = normalize_remote_path(remote_dir)
@@ -652,10 +682,40 @@ class RemoteSession:
         def make_dir(path):
             self._ensure_remote_dir(sftp, path)
 
-        def put(src, dst, callback, atime, mtime):
-            self._atomic_put(sftp, src, dst, callback, (atime, mtime) if preserve_times else None)
+        listings: dict = {}  # remote folder -> {name: attributes}, one listing per folder
 
-        return _run_jobs(dirs, make_dir, jobs, put, progress, cancel_event, on_error)
+        def existing(dst):
+            folder, name = remote_parent(dst), posixpath.basename(dst)
+            if folder not in listings:
+                try:
+                    listings[folder] = {a.filename: a for a in sftp.listdir_attr(folder)}
+                except FileNotFoundError:
+                    listings[folder] = {}
+            if name not in listings[folder]:
+                return None
+            # Only names the listing shows cost a round trip; look again in case it changed (Retry).
+            try:
+                attr = sftp.stat(dst)
+            except FileNotFoundError:
+                del listings[folder][name]
+                return None
+            return stat.S_ISDIR(attr.st_mode or 0), attr.st_size or 0, attr.st_mtime
+
+        def taken(dst):
+            return posixpath.basename(dst) in listings.get(remote_parent(dst), {})
+
+        def claim(dst):
+            listings.setdefault(remote_parent(dst), {})[posixpath.basename(dst)] = paramiko.SFTPAttributes()
+
+        def put(src, dst, callback, atime, mtime, offset):
+            times = (atime, mtime) if preserve_times else None
+            if offset:
+                _resume_put(sftp, src, dst, offset, callback, times)
+            else:
+                self._atomic_put(sftp, src, dst, callback, times)
+
+        resolver = _ConflictResolver(on_conflict, existing, taken, claim, remote_join, posixpath)
+        return _run_jobs(dirs, make_dir, jobs, put, progress, cancel_event, on_error, resolver)
 
     def _atomic_put(self, sftp, src: str, dst: str, callback, times) -> None:
         tmp = remote_join(remote_parent(dst), part_name(posixpath.basename(dst)))
@@ -722,11 +782,13 @@ class RemoteSession:
         cancel_event: Optional[threading.Event] = None,
         preserve_times: bool = True,
         on_error: Optional[ErrorCallback] = None,
+        on_conflict: Optional[ConflictCallback] = None,
     ) -> TransferResult:
         """Download files/folders into ``local_dir``.
 
         Each file is written to a temporary file in the destination folder and moved into
         place with ``os.replace`` once complete. Without ``on_error`` the first error is raised.
+        ``on_conflict`` works as for :meth:`upload`.
         """
         sftp = self._require()
         dirs: List[str] = []
@@ -746,10 +808,22 @@ class RemoteSession:
         def make_dir(path):
             os.makedirs(path, exist_ok=True)
 
-        def get(src, dst, callback, atime, mtime):
-            atomic_get(sftp, src, dst, callback, (atime, mtime) if preserve_times else None)
+        def existing(dst):
+            try:
+                st = os.stat(dst)
+            except FileNotFoundError:
+                return None
+            return stat.S_ISDIR(st.st_mode), st.st_size, st.st_mtime
 
-        return _run_jobs(dirs, make_dir, jobs, get, progress, cancel_event, on_error)
+        def get(src, dst, callback, atime, mtime, offset):
+            times = (atime, mtime) if preserve_times else None
+            if offset:
+                _resume_get(sftp, src, dst, offset, callback, times)
+            else:
+                atomic_get(sftp, src, dst, callback, times)
+
+        resolver = _ConflictResolver(on_conflict, existing, os.path.lexists, lambda dst: None, os.path.join, os.path)
+        return _run_jobs(dirs, make_dir, jobs, get, progress, cancel_event, on_error, resolver)
 
     def _plan_remote_dir(self, sftp, rdir, ldir, dirs, jobs, cancel_event) -> None:
         _check_cancel(cancel_event)
@@ -816,12 +890,131 @@ def atomic_get(sftp, src: str, dst: str, callback, times) -> None:
         raise
 
 
-def _attempt(action: Callable[[], None], path: str, on_error: Optional[ErrorCallback], state: dict) -> bool:
-    """Run ``action``, asking ``on_error`` what to do if it fails. Returns False if skipped."""
+def _resume_put(sftp, src: str, dst: str, offset: int, callback, times) -> None:
+    """Append the rest of ``src`` (from ``offset``) to the remote file ``dst``.
+
+    This writes to the target in place: it is already incomplete, so a failure only
+    leaves a longer prefix, which can be resumed again.
+    """
+    size = os.path.getsize(src)
+    with open(src, "rb") as local, sftp.open(dst, "r+b") as remote:
+        remote.set_pipelined(True)
+        local.seek(offset)
+        remote.seek(offset)
+        done = offset
+        while True:
+            chunk = local.read(32768)
+            if not chunk:
+                break
+            remote.write(chunk)
+            done += len(chunk)
+            callback(done, size)
+    if sftp.stat(dst).st_size != size:
+        raise IOError(f"Size mismatch after resuming {dst}")
+    if times is not None and times[0] is not None and times[1] is not None:
+        sftp.utime(dst, times)
+
+
+def _resume_get(sftp, src: str, dst: str, offset: int, callback, times) -> None:
+    """Append the rest of the remote ``src`` (from ``offset``) to the local file ``dst``, in place."""
+    size = sftp.stat(src).st_size or 0
+    with sftp.open(src, "rb") as remote, open(dst, "r+b") as local:
+        remote.seek(offset)
+        remote.prefetch(size)
+        local.seek(offset)
+        done = offset
+        while True:
+            chunk = remote.read(32768)
+            if not chunk:
+                break
+            local.write(chunk)
+            done += len(chunk)
+            callback(done, size)
+        local.truncate()
+    if os.path.getsize(dst) != size:
+        raise IOError(f"Size mismatch after resuming {dst}")
+    if times is not None and times[0] is not None and times[1] is not None:
+        os.utime(dst, times)
+
+
+def unique_name(name: str, taken: Callable[[str], bool]) -> str:
+    """``name (1).ext``, ``name (2).ext``, ... : the first one ``taken`` says is free."""
+    stem, ext = os.path.splitext(name)
+    if stem.startswith(".") and not ext:  # ".bashrc" has no extension
+        stem, ext = name, ""
+    for n in itertools.count(1):
+        candidate = f"{stem} ({n}){ext}"
+        if not taken(candidate):
+            return candidate
+    raise AssertionError("unreachable")
+
+
+class _ConflictResolver:
+    """Decides per file what to do when the target exists, remembering "apply to all" answers."""
+
+    def __init__(self, on_conflict: Optional[ConflictCallback], existing, taken, claim, join, pathmod):
+        self.on_conflict = on_conflict
+        self.existing = existing  # dst -> (is_dir, size, mtime) or None
+        self.taken = taken  # dst -> bool
+        self.claim = claim  # remember a name we are about to create
+        self.join = join
+        self.pathmod = pathmod
+        self.remembered: Optional[str] = None
+
+    def plan(self, src: str, dst: str, size: int, mtime: Optional[float]):
+        """Returns (dst, resume offset), or (None, reason) to skip the file."""
+        found = self.existing(dst)
+        if found is None:
+            self.claim(dst)
+            return dst, 0
+        is_dir, target_size, target_mtime = found
+        if is_dir:
+            raise IsADirectoryError(f"{dst} is a folder.")
+        if self.on_conflict is None:
+            return dst, 0
+        conflict = Conflict(src, dst, size, mtime, target_size, target_mtime)
+        action = self.remembered
+        if action is None:
+            action, apply_all = self.on_conflict(conflict)
+            if apply_all and action != CANCEL_TRANSFER:
+                self.remembered = action
+        return self._apply(action, conflict)
+
+    def _apply(self, action: str, c: Conflict):
+        if action == CANCEL_TRANSFER:
+            raise TransferCancelled()
+        if action == SKIP_EXISTING:
+            return None, "already exists (skipped)"
+        if action == OVERWRITE_IF_NEWER:
+            if c.source_mtime is not None and c.target_mtime is not None and c.source_mtime <= c.target_mtime:
+                return None, "the target is not older (skipped)"
+            return c.target, 0
+        if action == RESUME:
+            if c.can_resume:
+                return c.target, c.target_size
+            if c.target_size == c.source_size:
+                return None, "already complete (skipped)"
+            return c.target, 0  # the target is bigger: it can't be a prefix, so start over
+        if action == RENAME:
+            folder = self.pathmod.dirname(c.target)
+            name = unique_name(self.pathmod.basename(c.target), lambda n: self.taken(self.join(folder, n)))
+            target = self.join(folder, name)
+            self.claim(target)
+            return target, 0
+        return c.target, 0  # OVERWRITE
+
+
+_COPIED = object()
+
+
+def _attempt(action: Callable[[], object], path: str, on_error: Optional[ErrorCallback], state: dict):
+    """Run ``action``, asking ``on_error`` what to do if it fails.
+
+    Returns what ``action`` returned, or None if the user chose to skip it.
+    """
     while True:
         try:
-            action()
-            return True
+            return action()
         except TransferCancelled:
             raise
         except Exception as exc:  # noqa: BLE001 - handed to the caller's error callback
@@ -833,12 +1026,13 @@ def _attempt(action: Callable[[], None], path: str, on_error: Optional[ErrorCall
             if answer in (SKIP, SKIP_ALL):
                 state["skip_all"] = state.get("skip_all") or answer == SKIP_ALL
                 state["result"].skipped.append((path, error_text(exc)))
-                return False
+                return None
             raise TransferAborted(state["result"], exc) from exc
 
 
 def _run_jobs(dirs: List[str], make_dir, jobs: List[_Job], copy, progress, cancel_event,
-              on_error: Optional[ErrorCallback] = None) -> TransferResult:
+              on_error: Optional[ErrorCallback] = None,
+              resolver: Optional[_ConflictResolver] = None) -> TransferResult:
     result = TransferResult(total=len(jobs))
     state = {"result": result, "skip_all": False}
     total = sum(job[2] for job in jobs)
@@ -847,7 +1041,7 @@ def _run_jobs(dirs: List[str], make_dir, jobs: List[_Job], copy, progress, cance
         skipped_dirs: List[str] = []
         for d in dirs:
             _check_cancel(cancel_event)
-            if not _attempt(lambda d=d: make_dir(d), d, on_error, state):
+            if _attempt(lambda d=d: make_dir(d) or _COPIED, d, on_error, state) is None:
                 skipped_dirs.append(d.rstrip("/") + "/")
         for src, dst, size, atime, mtime in jobs:
             _check_cancel(cancel_event)
@@ -862,10 +1056,22 @@ def _run_jobs(dirs: List[str], make_dir, jobs: List[_Job], copy, progress, cance
                 if progress is not None:
                     progress(base + transferred, total, dst)
 
+            def one(src=src, dst=dst, size=size, atime=atime, mtime=mtime, callback=callback):
+                target, offset = resolver.plan(src, dst, size, mtime) if resolver is not None else (dst, 0)
+                if target is None:
+                    return offset  # the reason it was skipped
+                if offset and progress is not None:
+                    progress(base + offset, total, target)
+                copy(src, target, callback, atime, mtime, offset)
+                return _COPIED
+
             if progress is not None:
                 progress(base, total, dst)
-            if _attempt(lambda: copy(src, dst, callback, atime, mtime), src, on_error, state):
+            outcome = _attempt(one, src, on_error, state)
+            if outcome is _COPIED:
                 result.copied += 1
+            elif isinstance(outcome, str):
+                result.left_alone.append((src, outcome))
             done += size
             if progress is not None:
                 progress(done, total, dst)

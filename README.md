@@ -28,7 +28,10 @@ between them over SSH/SFTP.
 - If one file in a batch fails you choose **Retry**, **Skip**, **Skip all** or **Abort**, and get a
   summary of what was copied and skipped at the end
 - Drag & drop between the panels, and from your file manager onto the remote panel
-- Overwrite confirmation; timestamps are preserved
+- When a file already exists you see both sides' size and date and choose **Overwrite**, **Skip**,
+  **Overwrite if newer**, **Resume** (continue a partial copy) or **Rename** (keeps both as `name (1).ext`),
+  with **Apply to all remaining**. Folders are merged and the question is asked for the files inside them.
+  Timestamps are preserved
 - Rename, delete (recursive), create folder, properties with **chmod** (checkboxes or octal)
 - Quitting or disconnecting while transfers are queued asks first, then cancels them
 - Local deletes go to the **trash**; `Shift+Delete` deletes permanently. Remote deletes are always

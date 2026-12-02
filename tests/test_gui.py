@@ -23,6 +23,14 @@ def window(qapp, tmp_path, local_root, monkeypatch):
     win.errors = []
     win.passwords = []  # answers for ask_password(); default: cancel
     win.password_prompts = []
+    win.conflicts = []  # answers for ask_conflict(); default: overwrite
+    win.conflicts_seen = []
+
+    def ask_conflict(conflict, upload):
+        win.conflicts_seen.append(conflict)
+        return win.conflicts.pop(0) if win.conflicts else ("overwrite", False)
+
+    monkeypatch.setattr(win, "ask_conflict", ask_conflict)
     monkeypatch.setattr(win, "confirm", lambda title, text: win.answers.pop(0) if win.answers else True)
     monkeypatch.setattr(win, "ask_text", lambda title, label, text="": win.texts.pop(0) if win.texts else text)
     monkeypatch.setattr(win, "show_error", lambda title, text: win.errors.append((title, text)))
@@ -155,10 +163,10 @@ def test_upload_download_rename_delete(window, sftp_server, local_root, remote_r
     assert (remote_root / "notes.txt").read_text() == "notes"
     assert names(window.remote) == ["docs", "notes.txt"]  # remote root has no ".."
 
-    # Upload again -> overwrite prompt; answer "no" -> nothing happens
+    # Upload again -> the file exists; answer "skip" -> nothing happens
     (local_root / "notes.txt").write_text("changed")
     select(window.local, "notes.txt")
-    window.answers = [False]
+    window.conflicts = [("skip", False)]
     window.upload_selected()
     window.wait_for_transfers()
     assert (remote_root / "notes.txt").read_text() == "notes"
@@ -580,7 +588,6 @@ def test_batch_upload_skip_shows_summary(window, sftp_server, local_root, remote
     assert connect(window, sftp_server)
     asked = []
     monkeypatch.setattr(window, "ask_transfer_error", lambda title, path, msg: asked.append(path) or "skip")
-    window.answers = [True]  # overwrite prompt for b.txt
     assert window.upload([str(local_root / n) for n in ("a.txt", "b.txt", "c.txt")], "/", ask_target=False)
     window.wait_for_transfers()
     assert asked == [str(local_root / "b.txt")]
@@ -735,3 +742,55 @@ def test_edit_save_jumps_the_queue(window, sftp_server, remote_root, local_root,
     gate.set()
     window.wait_for_transfers()
     assert (remote_root / "config.ini").read_text() == "edited\n"
+
+
+# -- Phase 4: conflict dialog ---------------------------------------------------------------
+
+
+def test_conflict_dialog_buttons(qapp):
+    from lxscp.core import Conflict
+    from lxscp.dialogs import ConflictDialog
+
+    bigger_target = Conflict("/l/f", "/r/f", 10, 1_700_000_000, 20, 1_600_000_000)
+    d = ConflictDialog(bigger_target, upload=True)
+    assert not d.buttons["resume"].isEnabled()  # the target can't be a prefix of the source
+    d.apply_all.setChecked(True)
+    d.buttons["newer"].click()
+    assert d.result_choice() == ("newer", True)
+
+    partial = Conflict("/l/f", "/r/f", 20, 1_700_000_000, 10, 1_600_000_000)
+    d = ConflictDialog(partial, upload=False)
+    assert d.buttons["resume"].isEnabled()
+    d.buttons["resume"].click()
+    assert d.result_choice() == ("resume", False)
+    d = ConflictDialog(partial, upload=False)
+    d.apply_all.setChecked(True)
+    d.buttons["cancel"].click()
+    assert d.result_choice() == ("cancel", False)
+
+
+def test_upload_asks_per_file_in_merged_folder(window, sftp_server, local_root, remote_root):
+    (local_root / "site").mkdir()
+    (local_root / "site" / "index.html").write_text("new")
+    (local_root / "site" / "about.html").write_text("about")
+    (remote_root / "site").mkdir()
+    (remote_root / "site" / "index.html").write_text("old")
+    window.local.refresh()
+    assert connect(window, sftp_server)
+    window.conflicts = [("rename", False)]
+    assert window.upload([str(local_root / "site")], "/", ask_target=False)
+    window.wait_for_transfers()
+    assert [c.target for c in window.conflicts_seen] == ["/site/index.html"]
+    assert (remote_root / "site" / "index (1).html").read_text() == "new"
+    assert (remote_root / "site" / "index.html").read_text() == "old"
+    assert (remote_root / "site" / "about.html").read_text() == "about"
+
+
+def test_download_conflict_cancel(window, sftp_server, local_root, remote_root):
+    (remote_root / "f.txt").write_text("remote")
+    (local_root / "f.txt").write_text("local")
+    assert connect(window, sftp_server)
+    window.conflicts = [("cancel", False)]
+    assert window.download(["/f.txt"], str(local_root), ask_target=False)
+    window.wait_for_transfers()
+    assert (local_root / "f.txt").read_text() == "local" and window.queue.jobs[-1].status == "Cancelled"
