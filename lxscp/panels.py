@@ -9,7 +9,7 @@ import time
 from typing import Callable, List, Optional
 
 from PyQt6.QtCore import QCoreApplication, QItemSelectionModel, QMimeData, QMimeDatabase, Qt, QUrl, pyqtSignal
-from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
+from PyQt6.QtGui import QBrush, QColor, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -41,7 +41,32 @@ from lxscp.dialogs import Worker
 ListingDone = Callable[[Optional[List[FileEntry]], Optional[BaseException]], None]
 
 MIME_TYPE = "application/x-lxscp-paths"
-COLUMNS = ["Name", "Size", "Type", "Changed", "Rights", "Owner"]
+COLUMNS = ["Name", "Size", "Type", "Changed", "Rights", "Owner", "Compare"]
+COMPARE_COLUMN = 6
+
+# Comparison results as seen from one panel: (text, background colour). The text means the
+# colour is never the only cue.
+_MARKS = {
+    "only_here": ("＋ Only here", QColor(70, 130, 255, 70)),
+    "newer_here": ("▲ Newer here", QColor(40, 180, 70, 70)),
+    "older_here": ("▼ Older here", QColor(240, 160, 0, 80)),
+    "size_differs": ("≠ Size differs", QColor(230, 60, 60, 70)),
+    "differs_inside": ("… Differs inside", QColor(160, 160, 160, 70)),
+    "type_differs": ("≠ File vs folder", QColor(230, 60, 60, 70)),
+}
+
+
+def mark_for(kind: str, side: str) -> str:
+    """Translate a sync.compare_trees kind into a mark key from this panel's point of view."""
+    here, there = ("local", "remote") if side == "local" else ("remote", "local")
+    return {
+        f"only_{here}": "only_here",
+        f"{here}_newer": "newer_here",
+        f"{there}_newer": "older_here",
+        "size_differs": "size_differs",
+        "differs_inside": "differs_inside",
+        "type_differs": "type_differs",
+    }.get(kind, "")
 
 
 class EntryItem(QTreeWidgetItem):
@@ -49,7 +74,7 @@ class EntryItem(QTreeWidgetItem):
         self.entry = entry
         self.is_parent = is_parent
         if is_parent:
-            super().__init__(["..", "", "Parent directory", "", "", ""])
+            super().__init__(["..", "", "Parent directory", "", "", "", ""])
         else:
             super().__init__([
                 entry.name,
@@ -58,6 +83,7 @@ class EntryItem(QTreeWidgetItem):
                 format_timestamp(entry.mtime),
                 format_permissions(entry.mode),
                 entry.owner,
+                "",
             ])
             self.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
@@ -73,6 +99,8 @@ class EntryItem(QTreeWidgetItem):
             return e.mode & 0o7777
         if column == 5:
             return e.owner.casefold()
+        if column == COMPARE_COLUMN:
+            return self.text(COMPARE_COLUMN)
         return e.name.casefold()
 
     def __lt__(self, other: "EntryItem") -> bool:
@@ -120,6 +148,8 @@ class FileTree(QTreeWidget):
         self.setColumnWidth(3, 140)
         self.setColumnWidth(4, 80)
         self.setColumnWidth(5, 80)
+        self.setColumnWidth(COMPARE_COLUMN, 130)
+        self.setColumnHidden(COMPARE_COLUMN, True)  # shown while comparison marks are on
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -248,6 +278,8 @@ class FilePanel(QWidget):
         layout.addWidget(self.tree, 1)
         layout.addWidget(self.footer)
         self._entries: List[FileEntry] = []
+        self._marks: dict = {}  # name -> mark key, for the folder in self._marks_path
+        self._marks_path = ""
         self._request = 0  # bumped by every navigation; older listing results are ignored
         self._last_ok = False
         self.loading = False
@@ -427,6 +459,11 @@ class FilePanel(QWidget):
             item = EntryItem(entry)
             item.setIcon(0, self._icon_for(entry))
             items.append(item)
+        if self._marks_path != self.current_path:
+            self._marks, self._marks_path = {}, ""
+        for item in items:
+            self._apply_mark(item)
+        self.tree.setColumnHidden(COMPARE_COLUMN, not self._marks)
         self.tree.addTopLevelItems(items)
         self.tree.setSortingEnabled(True)
 
@@ -445,6 +482,35 @@ class FilePanel(QWidget):
             self.tree.setCurrentItem(current, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
             self.tree.scrollToItem(current)
         self._update_footer()
+
+    # -- comparison marks -------------------------------------------------------
+
+    def set_marks(self, path: str, marks: dict) -> None:
+        """Mark entries of ``path`` (name -> sync kind). Navigating elsewhere clears the marks."""
+        if path and path != self.current_path:
+            return  # the user has moved on since the comparison started
+        self._marks = {name: mark_for(kind, self.side) for name, kind in marks.items() if mark_for(kind, self.side)}
+        self._marks_path = path if self._marks else ""
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if isinstance(item, EntryItem):
+                self._apply_mark(item)
+        self.tree.setColumnHidden(COMPARE_COLUMN, not self._marks)
+
+    def clear_marks(self) -> None:
+        self.set_marks("", {})
+
+    def marks(self) -> dict:
+        """name -> mark text currently shown (for tests)."""
+        return {name: _MARKS[key][0] for name, key in self._marks.items()}
+
+    def _apply_mark(self, item: "EntryItem") -> None:
+        key = None if item.is_parent else self._marks.get(item.entry.name)
+        text, colour = _MARKS.get(key, ("", None))
+        item.setText(COMPARE_COLUMN, text)
+        brush = QBrush(colour) if colour is not None else QBrush()
+        for column in range(len(COLUMNS)):
+            item.setBackground(column, brush)
 
     def _update_footer(self) -> None:
         selected = self.selected_entries()

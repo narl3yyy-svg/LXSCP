@@ -50,11 +50,12 @@ from lxscp.core import (
     remote_parent,
     trust_host_key,
 )
-from lxscp.dialogs import ConflictDialog, GuiCaller, LoginDialog, PropertiesDialog, run_worker_modal
+from lxscp.dialogs import ConflictDialog, GuiCaller, LoginDialog, PropertiesDialog, SyncDialog, Worker, run_worker_modal
 from lxscp.panels import FilePanel, LocalPanel, RemotePanel
 from lxscp.queue_panel import QueueSignals, TransferPanel
 from lxscp.sites import SiteStore
 from lxscp.sshconfig import lookup as ssh_lookup
+from lxscp import sync
 from lxscp.transfers import (
     CANCELLED,
     DELETE,
@@ -141,6 +142,11 @@ class MainWindow(QMainWindow):
         self.transfer_progress.setRange(0, 1000)
         self.transfer_progress.setMaximumWidth(220)
         self.transfer_progress.setVisible(False)
+        self.keep_up_label = QLabel()
+        self.keep_up_label.setStyleSheet("QLabel { background: #fff3cd; color: #664d03; padding: 1px 6px; "
+                                         "border-radius: 3px; }")
+        self.keep_up_label.setVisible(False)
+        self.statusBar().addPermanentWidget(self.keep_up_label)
         self.statusBar().addPermanentWidget(self.transfer_progress)
         self.statusBar().addPermanentWidget(self.connection_label)
 
@@ -157,6 +163,17 @@ class MainWindow(QMainWindow):
         self._edit_timer.setSingleShot(True)
         self._edit_timer.setInterval(700)
         self._edit_timer.timeout.connect(self._upload_edited_files)
+
+        # Compare / synchronize / keep up to date.
+        self._workers: set = set()
+        self._keep_up: Optional[dict] = None  # {"local", "remote", "snapshot"} while active
+        self.keep_watcher = QFileSystemWatcher(self)
+        self.keep_watcher.directoryChanged.connect(self._on_keep_up_change)
+        self.keep_watcher.fileChanged.connect(self._on_keep_up_change)
+        self._keep_timer = QTimer(self)
+        self._keep_timer.setSingleShot(True)
+        self._keep_timer.setInterval(1000)
+        self._keep_timer.timeout.connect(self._upload_keep_up_changes)
 
         self.resize(1280, 760)
         geometry = self.settings.value("geometry")
@@ -222,6 +239,16 @@ class MainWindow(QMainWindow):
         self.act_refresh = self._action("&Refresh", self.refresh_active, "Ctrl+R", "view-refresh", SP.SP_BrowserReload,
                                         "Refresh (Ctrl+R)")
         self.act_about = self._action("&About LXSCP", self.show_about, None, "help-about")
+        self.act_compare = self._action("&Compare Directories", self.compare_directories, "Ctrl+=", "view-split-left-right",
+                                        None, "Mark the differences between the two folders (Ctrl+=)")
+        self.act_compare_recursive = self._action("Compare &Subfolders Too", self._set_compare_recursive)
+        self.act_compare_recursive.setCheckable(True)
+        self.act_compare_recursive.setChecked(self.settings.value("compare_recursive", False, type=bool))
+        self.act_sync = self._action("S&ynchronize...", self.synchronize, "Ctrl+S", "folder-sync", None,
+                                     "Make one folder match the other (Ctrl+S)")
+        self.act_keep_up = self._action("&Keep Remote Folder Up to Date", self.toggle_keep_up_to_date, "Ctrl+U",
+                                        None, None, "Upload local changes automatically while this is on (Ctrl+U)")
+        self.act_keep_up.setCheckable(True)
 
     def _create_menus(self):
         bar = self.menuBar()
@@ -233,6 +260,10 @@ class MainWindow(QMainWindow):
         m.addActions([self.act_edit, self.act_copy, self.act_upload, self.act_download])
         m.addSeparator()
         m.addActions([self.act_rename, self.act_delete, self.act_delete_permanently, self.act_mkdir, self.act_props])
+        m = bar.addMenu("&Commands")
+        m.addActions([self.act_compare, self.act_compare_recursive])
+        m.addSeparator()
+        m.addActions([self.act_sync, self.act_keep_up])
         m = bar.addMenu("&View")
         m.addAction(self.act_refresh)
         m.addAction(self.transfer_dock.toggleViewAction())
@@ -277,7 +308,8 @@ class MainWindow(QMainWindow):
 
     def _update_state(self):
         connected = self.session.is_connected()
-        for action in (self.act_disconnect, self.act_upload, self.act_download, self.act_copy):
+        for action in (self.act_disconnect, self.act_upload, self.act_download, self.act_copy,
+                       self.act_compare, self.act_sync, self.act_keep_up):
             action.setEnabled(connected)
         self.remote.setEnabled(connected)
         if connected:
@@ -478,6 +510,7 @@ class MainWindow(QMainWindow):
                                        f"Disconnect and cancel them?"):
             return False
         self.queue.cancel_all()
+        self._stop_keep_up()
         with self._transfer_lock:
             if self._transfer_session is not None:
                 self._transfer_session.disconnect()
@@ -534,9 +567,8 @@ class MainWindow(QMainWindow):
             left = f", {len(job.result.left_alone)} left as they were" if job.result.left_alone else ""
             self.statusBar().showMessage(
                 f"{title} {what} to {job.destination}: {job.result.copied} file(s) copied{left}", 5000)
-        if job.kind == DOWNLOAD:
-            self.local.refresh()
-        elif self.session.is_connected():
+        self.local.refresh()
+        if self.session.is_connected():
             self.remote.refresh()
 
     def _on_job_changed(self, job: TransferJob) -> None:
@@ -640,6 +672,170 @@ class MainWindow(QMainWindow):
 
         self._enqueue(DOWNLOAD, paths, local_dir, run)
         return True
+
+    # ------------------------------------------------------------------ compare and synchronize
+
+    def _in_background(self, fn, done: Callable[[object, Optional[BaseException]], None]) -> None:
+        """Run fn() in a worker thread; done(result, error) runs on the GUI thread."""
+        worker = Worker(lambda _w: fn(), self)
+        worker.succeeded.connect(lambda result: done(result, None))
+        worker.failed.connect(lambda error: done(None, error))
+        self._workers.add(worker)
+        worker.finished.connect(lambda: (self._workers.discard(worker), worker.deleteLater()))
+        worker.start()
+
+    def wait_for_background(self, timeout: float = 30.0) -> None:
+        """Process events until background comparisons have finished (tests)."""
+        deadline = time.monotonic() + timeout
+        while self._workers and time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            time.sleep(0.005)
+        QCoreApplication.processEvents()
+
+    def _set_compare_recursive(self, checked: bool) -> None:
+        self.settings.setValue("compare_recursive", checked)
+
+    def compare_directories(self) -> None:
+        """Mark what differs between the two panels' folders (in the background)."""
+        if not self._ensure_connected() or not self.remote.current_path:
+            return
+        local_dir, remote_dir = self.local.current_path, self.remote.current_path
+        recursive = self.act_compare_recursive.isChecked()
+        self.statusBar().showMessage("Comparing folders…")
+
+        def compare():
+            return sync.compare_trees(sync.walk_local(local_dir, recursive),
+                                      sync.walk_remote(self.session, remote_dir, recursive))
+
+        def done(differences, error):
+            if error is not None:
+                self.show_error("Compare directories", f"Could not compare the folders:\n{error_text(error)}")
+                return
+            marks = sync.top_level_marks(differences)
+            self.local.set_marks(local_dir, marks)
+            self.remote.set_marks(remote_dir, marks)
+            count = sum(1 for d in differences if d.kind not in (sync.SAME, sync.DIFFERS_INSIDE))
+            self.statusBar().showMessage(
+                "The folders are the same" if not count else f"{count} difference(s) found", 8000)
+
+        self._in_background(compare, done)
+
+    def plan_synchronization(self, local_dir: str, remote_dir: str, direction: str, recursive: bool,
+                             delete_extra: bool) -> List[sync.SyncAction]:
+        """Work out what a synchronization would do (blocking: call it off the GUI thread)."""
+        differences = sync.compare_trees(sync.walk_local(local_dir, recursive),
+                                         sync.walk_remote(self.session, remote_dir, recursive))
+        return sync.plan_sync(differences, local_dir, remote_dir, direction, delete_extra)
+
+    def ask_sync(self, local_dir: str, remote_dir: str) -> Optional[List[sync.SyncAction]]:
+        """Show the Synchronize dialog; returns the actions to run, or None."""
+        def planner(direction, recursive, delete_extra, done):
+            self._in_background(
+                lambda: self.plan_synchronization(local_dir, remote_dir, direction, recursive, delete_extra), done)
+
+        dialog = SyncDialog(local_dir, remote_dir, planner, self)
+        return dialog.planned() if dialog.exec() else None
+
+    def synchronize(self) -> None:
+        if not self._ensure_connected() or not self.remote.current_path:
+            return
+        actions = self.ask_sync(self.local.current_path, self.remote.current_path)
+        if actions:
+            self.run_sync(actions)
+
+    def run_sync(self, actions: List[sync.SyncAction]) -> bool:
+        """Queue the planned actions: copies first, then deletes (after a loud confirmation)."""
+        deletes = [a for a in actions if a.op in (sync.DELETE_LOCAL, sync.DELETE_REMOTE)]
+        if deletes:
+            shown = "\n".join(a.describe() for a in deletes[:15]) + ("\n..." if len(deletes) > 15 else "")
+            remote = any(a.op == sync.DELETE_REMOTE for a in deletes)
+            if not self.confirm("Delete files?",
+                                f"Synchronizing will DELETE {len(deletes)} item(s) that are not in the source:\n\n"
+                                f"{shown}\n\n" + ("Deletes on the server are permanent and cannot be undone. "
+                                                    if remote else "Local items go to the trash. ") +
+                                "Continue?"):
+                return False
+        for folder, sources in sync.group_by_folder(actions, sync.UPLOAD).items():
+            def run(job, ctx, folder=folder, sources=sources):
+                channel = self._transfer_channel()
+                _ensure_remote_dirs(channel, folder)
+                return channel.upload(sources, folder, ctx.progress, ctx.cancel_event, on_error=ctx.error_callback)
+            self._enqueue(UPLOAD, sources, folder, run)
+        for folder, sources in sync.group_by_folder(actions, sync.DOWNLOAD).items():
+            def run(job, ctx, folder=folder, sources=sources):
+                os.makedirs(folder, exist_ok=True)
+                return self._transfer_channel().download(sources, folder, ctx.progress, ctx.cancel_event,
+                                                         on_error=ctx.error_callback)
+            self._enqueue(DOWNLOAD, sources, folder, run)
+        for folder, paths in sync.group_by_folder(actions, sync.DELETE_REMOTE).items():
+            self._enqueue(DELETE, paths, folder,
+                          lambda job, ctx, paths=paths: self._transfer_channel().delete(paths, ctx.cancel_event))
+        for folder, paths in sync.group_by_folder(actions, sync.DELETE_LOCAL).items():
+            self._enqueue(DELETE, paths, folder, lambda job, ctx, paths=paths: _trash_all(paths),
+                          label=f"{len(paths)} local item(s) in {folder} (to the trash)")
+        return True
+
+    # -- keep remote folder up to date
+
+    def toggle_keep_up_to_date(self, checked: bool) -> None:
+        if not checked:
+            self._stop_keep_up()
+            return
+        local_dir, remote_dir = self.local.current_path, self.remote.current_path
+        if not self._ensure_connected() or not remote_dir or not self.confirm(
+                "Keep remote folder up to date",
+                f"While this is on, files you change or add in\n{local_dir}\nare uploaded to\n{remote_dir}\n"
+                f"automatically. Deleting files locally does not delete them on the server.\n\nTurn it on?"):
+            self.act_keep_up.setChecked(False)
+            return
+        self._keep_up = {"local": local_dir, "remote": remote_dir, "snapshot": sync.snapshot_local(local_dir)}
+        self._watch_keep_up_tree()
+        self.act_keep_up.setChecked(True)
+        self.keep_up_label.setText(f"⟳ Keeping {remote_dir} up to date")
+        self.keep_up_label.setToolTip(f"Local changes in {local_dir} are uploaded to {remote_dir}. "
+                                      f"Commands > Keep Remote Folder Up to Date turns it off.")
+        self.keep_up_label.setVisible(True)
+
+    def _watch_keep_up_tree(self, limit: int = 20000) -> None:
+        state = self._keep_up
+        paths = [state["local"]] + [os.path.join(state["local"], *rel.split("/")) for rel in state["snapshot"]]
+        watched = set(self.keep_watcher.files()) | set(self.keep_watcher.directories())
+        new = [p for p in paths[:limit] if p not in watched]
+        if new:
+            self.keep_watcher.addPaths(new)
+
+    def _stop_keep_up(self) -> None:
+        self._keep_up = None
+        self._keep_timer.stop()
+        watched = self.keep_watcher.files() + self.keep_watcher.directories()
+        if watched:
+            self.keep_watcher.removePaths(watched)
+        self.act_keep_up.setChecked(False)
+        self.keep_up_label.setVisible(False)
+
+    def _on_keep_up_change(self, _path: str) -> None:
+        if self._keep_up is not None:
+            self._keep_timer.start()  # debounce: wait until saving has settled
+
+    def _upload_keep_up_changes(self) -> None:
+        state = self._keep_up
+        if state is None or not self.session.is_connected():
+            return
+        after = sync.snapshot_local(state["local"])
+        changed = sync.changed_since(state["snapshot"], after)
+        state["snapshot"] = after
+        self._watch_keep_up_tree()
+        groups: Dict[str, List[str]] = {}
+        for rel in changed:
+            parent = posixpath.dirname(rel)
+            remote_folder = posixpath.join(state["remote"], parent) if parent else state["remote"]
+            groups.setdefault(remote_folder, []).append(os.path.join(state["local"], *rel.split("/")))
+        for folder, sources in groups.items():
+            def run(job, ctx, folder=folder, sources=sources):
+                channel = self._transfer_channel()
+                _ensure_remote_dirs(channel, folder)
+                return channel.upload(sources, folder, ctx.progress, ctx.cancel_event, on_error=ctx.error_callback)
+            self._enqueue(UPLOAD, sources, folder, run)
 
     # ------------------------------------------------------------------ file commands
 
@@ -902,6 +1098,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._closing = True
+        self._stop_keep_up()
         self.queue.cancel_all()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("window_state", self.saveState())
@@ -912,9 +1109,31 @@ class MainWindow(QMainWindow):
         self.session.disconnect()
         self.queue.close(timeout=5.0)
         self.remote.shutdown()
+        for worker in list(self._workers):
+            worker.wait(3000)
         for path in self.edit_dirs:
             shutil.rmtree(path, ignore_errors=True)
         super().closeEvent(event)
+
+
+def _ensure_remote_dirs(channel: RemoteSession, path: str) -> None:
+    """Create ``path`` and any missing parents on the server (like mkdir -p)."""
+    missing = []
+    while path not in ("", "/"):
+        try:
+            channel.stat(path)
+            break
+        except FileNotFoundError:
+            missing.append(path)
+            path = remote_parent(path)
+    for folder in reversed(missing):
+        channel.mkdir(folder)
+
+
+def _trash_all(paths: List[str]) -> None:
+    failed = [p for p in paths if not move_to_trash(p)]
+    if failed:
+        raise OSError("Could not move to the trash: " + ", ".join(failed))
 
 
 def _is_auth_failure(error) -> bool:

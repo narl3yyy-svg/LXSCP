@@ -6,7 +6,7 @@ import os
 import stat
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -46,6 +47,7 @@ from lxscp.core import (
     format_timestamp,
 )
 from lxscp.sites import Site, SiteStore
+from lxscp.sync import BOTH_WAYS, DELETE_LOCAL, DELETE_REMOTE, LEAVE, TO_LOCAL, TO_REMOTE, SyncAction
 from lxscp.sshconfig import lookup
 
 
@@ -571,6 +573,121 @@ class ConflictDialog(QDialog):
     def result_choice(self):
         """(action, apply to all remaining)."""
         return self.choice, self.apply_all.isChecked() and self.choice != CANCEL_TRANSFER
+
+
+class SyncDialog(QDialog):
+    """Choose how to synchronize the two panels' folders, preview the result, then run it.
+
+    ``planner(direction, recursive, delete_extra, done)`` computes the plan in the background
+    and calls ``done(actions, error)`` on the GUI thread.
+    """
+
+    def __init__(self, local_dir: str, remote_dir: str, planner, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Synchronize")
+        self.resize(680, 480)
+        self.planner = planner
+        self.actions: Optional[list] = None
+        self._request = 0
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"Local:  {local_dir}\nRemote:  {remote_dir}"))
+
+        box = QGroupBox("Direction")
+        directions = QVBoxLayout(box)
+        self.to_remote = QRadioButton("Local → remote (upload what is new or changed locally)")
+        self.to_local = QRadioButton("Remote → local (download what is new or changed on the server)")
+        self.both = QRadioButton("Both ways (the newer copy wins; nothing is deleted)")
+        self.to_remote.setChecked(True)
+        for button in (self.to_remote, self.to_local, self.both):
+            directions.addWidget(button)
+            button.toggled.connect(self._options_changed)
+        layout.addWidget(box)
+
+        self.recursive = QCheckBox("Include subfolders")
+        self.recursive.setChecked(True)
+        self.recursive.toggled.connect(self._options_changed)
+        self.delete_extra = QCheckBox("Delete files on the target that are not in the source")
+        self.delete_extra.toggled.connect(self._options_changed)
+        self.delete_warning = QLabel("<b>Warning:</b> files only on the target will be deleted. "
+                                     "Deletes on the server cannot be undone.")
+        self.delete_warning.setStyleSheet("color: #c62828;")
+        self.delete_warning.setVisible(False)
+        layout.addWidget(self.recursive)
+        layout.addWidget(self.delete_extra)
+        layout.addWidget(self.delete_warning)
+
+        self.preview = QListWidget()
+        self.summary = QLabel("Press Preview to see what will happen.")
+        layout.addWidget(self.preview, 1)
+        layout.addWidget(self.summary)
+
+        self.preview_button = QPushButton("Preview")
+        self.preview_button.clicked.connect(self.compute_preview)
+        self.run_button = QPushButton("Synchronize")
+        self.run_button.setEnabled(False)
+        self.run_button.clicked.connect(self.accept)
+        close = QPushButton("Cancel")
+        close.clicked.connect(self.reject)
+        row = QHBoxLayout()
+        row.addWidget(self.preview_button)
+        row.addStretch(1)
+        row.addWidget(self.run_button)
+        row.addWidget(close)
+        layout.addLayout(row)
+
+    def direction(self) -> str:
+        if self.to_local.isChecked():
+            return TO_LOCAL
+        return BOTH_WAYS if self.both.isChecked() else TO_REMOTE
+
+    def _options_changed(self, *_):
+        self.delete_extra.setEnabled(self.direction() != BOTH_WAYS)
+        self.delete_warning.setVisible(self.delete_extra.isChecked() and self.delete_extra.isEnabled())
+        self.actions = None
+        self._request += 1
+        self.preview.clear()
+        self.run_button.setEnabled(False)
+        self.summary.setText("Press Preview to see what will happen.")
+
+    def compute_preview(self) -> None:
+        self._request += 1
+        request = self._request
+        self.preview.clear()
+        self.run_button.setEnabled(False)
+        self.preview_button.setEnabled(False)
+        self.summary.setText("Comparing folders…")
+        delete = self.delete_extra.isChecked() and self.delete_extra.isEnabled()
+        self.planner(self.direction(), self.recursive.isChecked(), delete,
+                     lambda actions, error: self._show_preview(request, actions, error))
+
+    def _show_preview(self, request: int, actions, error) -> None:
+        if request != self._request:
+            return
+        self.preview_button.setEnabled(True)
+        if error is not None:
+            self.summary.setText(f"Could not compare the folders: {error}")
+            return
+        self.actions = actions
+        for action in actions:
+            item = QListWidgetItem(action.describe())
+            if action.op in (DELETE_LOCAL, DELETE_REMOTE):
+                item.setForeground(Qt.GlobalColor.red)
+            elif action.op == LEAVE:
+                item.setForeground(Qt.GlobalColor.gray)
+            self.preview.addItem(item)
+        work = [a for a in actions if a.op != LEAVE]
+        deletes = sum(1 for a in actions if a.op in (DELETE_LOCAL, DELETE_REMOTE))
+        if not work:
+            self.summary.setText("Nothing to do: the folders are in sync.")
+        else:
+            text = f"{len(work)} change(s)"
+            if deletes:
+                text += f", including {deletes} delete(s)"
+            self.summary.setText(text + ".")
+        self.run_button.setEnabled(bool(work))
+
+    def planned(self) -> List[SyncAction]:
+        return [a for a in (self.actions or []) if a.op != LEAVE]
 
 
 def run_worker_modal(parent: QWidget, title: str, fn: Callable[[Worker], object]):

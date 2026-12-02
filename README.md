@@ -40,6 +40,13 @@ between them over SSH/SFTP.
   If someone changed the file on the server in the meantime, LXSCP asks whether to overwrite it, download
   their version and reopen it, or cancel
 - Remote folders load in the background, so a slow server never freezes the window
+- **Compare Directories** (`Ctrl+=`) marks what is only on one side, newer, older or a different size,
+  with a colour and a label in a *Compare* column (optionally including subfolders)
+- **Synchronize** (`Ctrl+S`): local → remote, remote → local, or both ways (newest wins), with a
+  preview of every change before anything runs. Deleting extra files on the target is off by default
+  and asks again with a clear warning. The work goes through the transfer queue
+- **Keep Remote Folder Up to Date** (`Ctrl+U`): while on (shown in the status bar), local files you
+  change or add are uploaded automatically. Local deletes are not copied to the server
 - Path bar, parent/home/refresh buttons, sortable columns (folders always first)
 - Open a session from the command line: `lxscp sftp://user@host:2222/var/www` (`sftp://alias/path` works
   with `~/.ssh/config` aliases too)
@@ -59,6 +66,9 @@ between them over SSH/SFTP.
 | Delete permanently | `Shift+Delete` / `Shift+F8` | `fn+Shift+Delete` |
 | Properties / permissions | `F9` / `Ctrl+I` | `Cmd+I` |
 | Refresh | `Ctrl+R` | `Cmd+R` |
+| Compare directories | `Ctrl+=` | `Cmd+=` |
+| Synchronize | `Ctrl+S` | `Cmd+S` |
+| Keep remote folder up to date (on/off) | `Ctrl+U` | `Cmd+U` |
 | Parent directory | `Backspace` / `Alt+Up` | `Cmd+Up` |
 | Open folder / file | `Enter` | `Return` |
 | Switch panel | `Tab` | `Tab` |

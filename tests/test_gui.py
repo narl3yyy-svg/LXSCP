@@ -794,3 +794,122 @@ def test_download_conflict_cancel(window, sftp_server, local_root, remote_root):
     assert window.download(["/f.txt"], str(local_root), ask_target=False)
     window.wait_for_transfers()
     assert (local_root / "f.txt").read_text() == "local" and window.queue.jobs[-1].status == "Cancelled"
+
+
+# -- Phase 5: compare and synchronize ----------------------------------------------------------
+
+
+def _two_sides(local_root, remote_root):
+    (local_root / "same.txt").write_text("same")
+    (remote_root / "same.txt").write_text("same")
+    for p in (local_root / "same.txt", remote_root / "same.txt"):
+        os.utime(p, (1_600_000_000, 1_600_000_000))
+    (local_root / "mine.txt").write_text("only local")
+    (remote_root / "theirs.txt").write_text("only remote")
+    (local_root / "page.html").write_text("new version")
+    os.utime(local_root / "page.html", (1_700_000_000, 1_700_000_000))
+    (remote_root / "page.html").write_text("old")
+    os.utime(remote_root / "page.html", (1_600_000_000, 1_600_000_000))
+
+
+def test_compare_directories_marks_both_panels(window, sftp_server, local_root, remote_root):
+    _two_sides(local_root, remote_root)
+    window.local.refresh()
+    assert connect(window, sftp_server)
+    window.compare_directories()
+    window.wait_for_background()
+    assert window.local.marks() == {"mine.txt": "＋ Only here", "page.html": "▲ Newer here"}
+    assert window.remote.marks() == {"theirs.txt": "＋ Only here", "page.html": "▼ Older here"}
+    assert not window.local.tree.isColumnHidden(6)
+    item = next(window.local.tree.topLevelItem(i) for i in range(window.local.tree.topLevelItemCount())
+                if window.local.tree.topLevelItem(i).text(0) == "mine.txt")
+    assert item.text(6) == "＋ Only here" and item.background(0).color().alpha() > 0  # text and colour
+    (local_root / "sub").mkdir()
+    window.local.navigate(str(local_root / "sub"))
+    assert window.local.marks() == {} and window.local.tree.isColumnHidden(6)
+
+
+def test_synchronize_local_to_remote_with_delete(window, sftp_server, local_root, remote_root):
+    from lxscp import sync
+
+    _two_sides(local_root, remote_root)
+    assert connect(window, sftp_server)
+    actions = window.plan_synchronization(str(local_root), "/", sync.TO_REMOTE, True, True)
+    planned = {(a.op, a.rel) for a in actions if a.op != sync.LEAVE}
+    assert planned == {("upload", "mine.txt"), ("upload", "page.html"), ("delete_remote", "theirs.txt")}
+    seen = []
+    window.confirm = lambda title, text: seen.append(text) or False
+    assert not window.run_sync([a for a in actions if a.op != sync.LEAVE])  # refused the loud delete warning
+    assert "DELETE 1 item" in seen[0] and "cannot be undone" in seen[0]
+    window.confirm = lambda title, text: True
+    assert window.run_sync([a for a in actions if a.op != sync.LEAVE])
+    window.wait_for_transfers()
+    assert (remote_root / "mine.txt").read_text() == "only local"
+    assert (remote_root / "page.html").read_text() == "new version"
+    assert not (remote_root / "theirs.txt").exists()
+
+
+def test_synchronize_both_ways_into_new_subfolder(window, sftp_server, local_root, remote_root):
+    from lxscp import sync
+
+    _two_sides(local_root, remote_root)
+    (remote_root / "docs").mkdir()
+    (remote_root / "docs" / "guide.txt").write_text("guide")
+    (local_root / "docs").mkdir()
+    (local_root / "docs" / "local-only").mkdir()
+    (local_root / "docs" / "local-only" / "n.txt").write_text("n")
+    assert connect(window, sftp_server)
+    actions = window.plan_synchronization(str(local_root), "/", sync.BOTH_WAYS, True, False)
+    assert window.run_sync([a for a in actions if a.op != sync.LEAVE])
+    window.wait_for_transfers()
+    assert (local_root / "theirs.txt").read_text() == "only remote"
+    assert (local_root / "docs" / "guide.txt").read_text() == "guide"
+    assert (remote_root / "docs" / "local-only" / "n.txt").read_text() == "n"
+    assert (remote_root / "page.html").read_text() == "new version"
+
+
+def test_sync_dialog_preview(qapp):
+    from lxscp import sync
+    from lxscp.dialogs import SyncDialog
+
+    calls = []
+
+    def planner(direction, recursive, delete_extra, done):
+        calls.append((direction, recursive, delete_extra))
+        done([sync.SyncAction(sync.UPLOAD, "a.txt", "/l/a.txt", "/r/a.txt"),
+              sync.SyncAction(sync.DELETE_REMOTE, "b.txt", "/l/b.txt", "/r/b.txt"),
+              sync.SyncAction(sync.LEAVE, "c.txt", "/l/c.txt", "/r/c.txt", reason="newer on the target")], None)
+
+    d = SyncDialog("/l", "/r", planner)
+    assert not d.run_button.isEnabled() and not d.delete_warning.isVisibleTo(d)
+    d.delete_extra.setChecked(True)
+    assert d.delete_warning.isVisibleTo(d)
+    d.preview_button.click()
+    assert calls == [("to_remote", True, True)]
+    assert d.preview.count() == 3 and d.run_button.isEnabled()
+    assert "including 1 delete" in d.summary.text()
+    assert [a.rel for a in d.planned()] == ["a.txt", "b.txt"]
+    d.both.setChecked(True)  # changing options invalidates the preview
+    assert not d.run_button.isEnabled() and not d.delete_extra.isEnabled() and d.planned() == []
+
+
+def test_keep_remote_up_to_date(window, sftp_server, local_root, remote_root):
+    (local_root / "watched.txt").write_text("v1")
+    window.local.refresh()
+    assert connect(window, sftp_server)
+    window.act_keep_up.trigger()  # confirm() answers yes
+    assert window.act_keep_up.isChecked() and window.keep_up_label.isVisible()
+    assert "Keeping / up to date" in window.keep_up_label.text()
+    (local_root / "watched.txt").write_text("v2 longer")
+    (local_root / "new").mkdir()
+    (local_root / "new" / "deep.txt").write_text("deep")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (remote_root / "new" / "deep.txt").exists():
+        QApplication.processEvents()  # the file watcher and the 1 s debounce do the rest
+        window.wait_for_transfers(1)
+    assert (remote_root / "watched.txt").read_text() == "v2 longer"
+    assert (remote_root / "new" / "deep.txt").read_text() == "deep"
+    window.act_keep_up.trigger()
+    assert not window.act_keep_up.isChecked() and not window.keep_up_label.isVisible()
+    window.disconnect_session()
+    assert not window.act_keep_up.isEnabled()
