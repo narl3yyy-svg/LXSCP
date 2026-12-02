@@ -11,7 +11,7 @@ import pwd
 import shutil
 import stat
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlsplit
@@ -20,6 +20,13 @@ import paramiko
 
 # bytes_done, bytes_total, current item
 ProgressCallback = Callable[[int, int, str], None]
+
+# Answers to a per-file transfer error (see ErrorCallback).
+RETRY, SKIP, SKIP_ALL, ABORT = "retry", "skip", "skip_all", "abort"
+# (path of the failed item, error) -> one of RETRY, SKIP, SKIP_ALL, ABORT
+ErrorCallback = Callable[[str, BaseException], str]
+
+PART_SUFFIX = ".lxscp-part"
 
 
 def config_dir() -> str:
@@ -46,6 +53,8 @@ class FileEntry:
     mode: int = 0
     is_link: bool = False
     owner: str = ""
+    # True while a symlink's target has not been looked up yet (see RemoteSession.resolve_links).
+    link_pending: bool = False
 
     @property
     def type_name(self) -> str:
@@ -196,6 +205,11 @@ def list_local(path: str) -> List[FileEntry]:
     return sort_entries(entries)
 
 
+def part_name(name: str) -> str:
+    """Name of the temporary file a transfer writes before moving it into place."""
+    return f".{name}{PART_SUFFIX}"
+
+
 def delete_local(paths: Sequence[str]) -> None:
     for path in paths:
         if os.path.isdir(path) and not os.path.islink(path):
@@ -210,7 +224,43 @@ def delete_local(paths: Sequence[str]) -> None:
 
 
 class TransferCancelled(Exception):
-    """Raised when the user cancels a running operation."""
+    """Raised when the user cancels a running operation.
+
+    ``result`` holds what was done before the cancel, when known.
+    """
+
+    result: Optional["TransferResult"] = None
+
+
+class TransferAborted(Exception):
+    """Raised when the user chose Abort after a file failed. ``result`` holds what was done."""
+
+    def __init__(self, result: "TransferResult", error: BaseException):
+        self.result = result
+        self.error = error
+        super().__init__(str(error) or error.__class__.__name__)
+
+
+@dataclass
+class TransferResult:
+    """Outcome of an upload or download batch."""
+
+    copied: int = 0
+    skipped: List[Tuple[str, str]] = field(default_factory=list)  # (path, error message)
+    total: int = 0  # files planned
+
+    def summary(self) -> str:
+        text = f"{self.copied} copied, {len(self.skipped)} skipped"
+        if self.skipped:
+            shown = [f"{path}: {message}" for path, message in self.skipped[:10]]
+            if len(self.skipped) > 10:
+                shown.append(f"... and {len(self.skipped) - 10} more")
+            text += ".\n\n" + "\n".join(shown)
+        return text
+
+
+def error_text(error: BaseException) -> str:
+    return str(error) or error.__class__.__name__
 
 
 class UnknownHostKey(Exception):
@@ -262,10 +312,26 @@ def _remote_owner(attr: paramiko.SFTPAttributes) -> str:
 _Job = Tuple[str, str, int, Optional[float], Optional[float]]
 
 
+def _locked(method):
+    """Serialize calls on the session's SFTP channel.
+
+    paramiko's SFTPClient cannot have two threads waiting for replies at the same time,
+    and listings now run in background threads.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class RemoteSession:
-    """A single SSH/SFTP connection."""
+    """A single SSH/SFTP connection. Safe to use from several threads (calls are serialized)."""
 
     def __init__(self, known_hosts_path: Optional[str] = None):
+        self.lock = threading.RLock()
         self.known_hosts_path = known_hosts_path or known_hosts_file()
         self.client: Optional[paramiko.SSHClient] = None
         self.sftp: Optional[paramiko.SFTPClient] = None
@@ -348,39 +414,76 @@ class RemoteSession:
 
     # -- browsing and simple commands -------------------------------------
 
-    def list_dir(self, path: str) -> List[FileEntry]:
+    @_locked
+    def list_dir(self, path: str, resolve_links: bool = True) -> List[FileEntry]:
+        """List a folder.
+
+        With ``resolve_links=False`` symlinks are not followed (no extra round trip per
+        link); they come back with ``link_pending=True`` and can be completed later with
+        :meth:`resolve_links`.
+        """
         sftp = self._require()
         path = normalize_remote_path(path)
         entries = []
         for attr in sftp.listdir_attr(path):
             if not is_safe_name(attr.filename):
                 continue
-            full = remote_join(path, attr.filename)
             mode = attr.st_mode or 0
-            is_link = stat.S_ISLNK(mode)
-            is_dir = stat.S_ISDIR(mode)
-            size = attr.st_size or 0
-            if is_link:
-                try:
-                    target = sftp.stat(full)
-                    is_dir = stat.S_ISDIR(target.st_mode or 0)
-                    size = target.st_size or 0
-                except OSError:  # broken link
-                    pass
             entries.append(
                 FileEntry(
                     name=attr.filename,
-                    path=full,
-                    is_dir=is_dir,
-                    size=0 if is_dir else size,
+                    path=remote_join(path, attr.filename),
+                    is_dir=stat.S_ISDIR(mode),
+                    size=0 if stat.S_ISDIR(mode) else attr.st_size or 0,
                     mtime=attr.st_mtime or 0,
                     mode=mode,
-                    is_link=is_link,
+                    is_link=stat.S_ISLNK(mode),
                     owner=_remote_owner(attr),
+                    link_pending=stat.S_ISLNK(mode),
                 )
             )
+        if resolve_links:
+            self.resolve_links(entries)
         return sort_entries(entries)
 
+    @_locked
+    def resolve_links(self, entries: Sequence[FileEntry],
+                      cancel_event: Optional[threading.Event] = None) -> List[FileEntry]:
+        """Follow the pending symlinks in ``entries`` (in place). Returns the entries that changed."""
+        sftp = self._require()
+        changed = []
+        for entry in entries:
+            if not entry.link_pending:
+                continue
+            _check_cancel(cancel_event)
+            entry.link_pending = False
+            try:
+                target = sftp.stat(entry.path)
+            except OSError:  # broken link
+                changed.append(entry)
+                continue
+            entry.is_dir = stat.S_ISDIR(target.st_mode or 0)
+            entry.size = 0 if entry.is_dir else target.st_size or 0
+            changed.append(entry)
+        return changed
+
+    @_locked
+    def stat(self, path: str) -> FileEntry:
+        """Look up one path (following symlinks)."""
+        path = normalize_remote_path(path)
+        attr = self._require().stat(path)
+        mode = attr.st_mode or 0
+        return FileEntry(
+            name=posixpath.basename(path) or "/",
+            path=path,
+            is_dir=stat.S_ISDIR(mode),
+            size=0 if stat.S_ISDIR(mode) else attr.st_size or 0,
+            mtime=attr.st_mtime or 0,
+            mode=mode,
+            owner=_remote_owner(attr),
+        )
+
+    @_locked
     def exists(self, path: str) -> bool:
         try:
             self._require().stat(path)
@@ -388,15 +491,19 @@ class RemoteSession:
         except FileNotFoundError:
             return False
 
+    @_locked
     def mkdir(self, path: str) -> None:
         self._require().mkdir(path)
 
+    @_locked
     def rename(self, old: str, new: str) -> None:
         self._require().rename(old, new)
 
+    @_locked
     def chmod(self, path: str, mode: int) -> None:
         self._require().chmod(path, mode)
 
+    @_locked
     def delete(self, paths: Sequence[str], cancel_event: Optional[threading.Event] = None) -> None:
         sftp = self._require()
         for path in paths:
@@ -417,6 +524,7 @@ class RemoteSession:
 
     # -- transfers ----------------------------------------------------------
 
+    @_locked
     def upload(
         self,
         local_paths: Sequence[str],
@@ -424,8 +532,14 @@ class RemoteSession:
         progress: Optional[ProgressCallback] = None,
         cancel_event: Optional[threading.Event] = None,
         preserve_times: bool = True,
-    ) -> int:
-        """Upload files/folders into ``remote_dir``. Returns the number of files copied."""
+        on_error: Optional[ErrorCallback] = None,
+    ) -> TransferResult:
+        """Upload files/folders into ``remote_dir``.
+
+        Every file is written to a temporary ``.<name>.lxscp-part`` sibling first and only
+        moved over the target once it is complete, so a failed or cancelled upload never
+        leaves a truncated file behind. Without ``on_error`` the first error is raised.
+        """
         sftp = self._require()
         remote_dir = normalize_remote_path(remote_dir)
         dirs: List[str] = []
@@ -454,24 +568,71 @@ class RemoteSession:
                 st = os.stat(local)
                 jobs.append((local, target, st.st_size, st.st_atime, st.st_mtime))
 
-        for d in dirs:
-            _check_cancel(cancel_event)
-            self._ensure_remote_dir(sftp, d)
+        def make_dir(path):
+            self._ensure_remote_dir(sftp, path)
 
-        def put(src, dst, callback):
-            sftp.put(src, dst, callback=callback)
+        def put(src, dst, callback, atime, mtime):
+            self._atomic_put(sftp, src, dst, callback, (atime, mtime) if preserve_times else None)
 
-        def cleanup(dst):
+        return _run_jobs(dirs, make_dir, jobs, put, progress, cancel_event, on_error)
+
+    def _atomic_put(self, sftp, src: str, dst: str, callback, times) -> None:
+        tmp = remote_join(remote_parent(dst), part_name(posixpath.basename(dst)))
+        try:
+            existing = sftp.stat(dst).st_mode or 0
+        except FileNotFoundError:
+            existing_mode = None
+        else:
+            if stat.S_ISDIR(existing):
+                raise IsADirectoryError(f"{dst} is a folder.")
+            existing_mode = stat.S_IMODE(existing)
+        try:
+            sftp.put(src, tmp, callback=callback)
+            if existing_mode is not None:
+                sftp.chmod(tmp, existing_mode)
+            if times is not None and times[0] is not None and times[1] is not None:
+                sftp.utime(tmp, times)
+            self._replace(sftp, tmp, dst)
+        except BaseException:
             try:
-                sftp.remove(dst)
-            except OSError:
+                sftp.remove(tmp)
+            except Exception:  # noqa: BLE001 - best effort, the connection may be gone
                 pass
+            raise
 
-        def set_times(dst, atime, mtime):
-            sftp.utime(dst, (atime, mtime))
+    @staticmethod
+    def _replace(sftp, tmp: str, dst: str) -> None:
+        """Move ``tmp`` over ``dst``, atomically when the server supports posix-rename."""
+        try:
+            sftp.posix_rename(tmp, dst)
+            return
+        except IOError:
+            pass  # not supported by this server: fall back below
+        try:
+            st = sftp.lstat(dst)
+        except FileNotFoundError:
+            sftp.rename(tmp, dst)
+            return
+        if stat.S_ISDIR(st.st_mode or 0):
+            raise IsADirectoryError(f"{dst} is a folder.")
+        # Keep the old file aside until the new one is in place, so a failure can be undone.
+        backup = remote_join(remote_parent(dst), f".{posixpath.basename(dst)}.lxscp-old")
+        try:
+            sftp.remove(backup)
+        except IOError:
+            pass
+        sftp.rename(dst, backup)
+        try:
+            sftp.rename(tmp, dst)
+        except BaseException:
+            sftp.rename(backup, dst)
+            raise
+        try:
+            sftp.remove(backup)
+        except IOError:
+            pass
 
-        return _run_jobs(jobs, put, cleanup, set_times if preserve_times else None, progress, cancel_event)
-
+    @_locked
     def download(
         self,
         remote_paths: Sequence[str],
@@ -479,8 +640,13 @@ class RemoteSession:
         progress: Optional[ProgressCallback] = None,
         cancel_event: Optional[threading.Event] = None,
         preserve_times: bool = True,
-    ) -> int:
-        """Download files/folders into ``local_dir``. Returns the number of files copied."""
+        on_error: Optional[ErrorCallback] = None,
+    ) -> TransferResult:
+        """Download files/folders into ``local_dir``.
+
+        Each file is written to a temporary file in the destination folder and moved into
+        place with ``os.replace`` once complete. Without ``on_error`` the first error is raised.
+        """
         sftp = self._require()
         dirs: List[str] = []
         jobs: List[_Job] = []
@@ -496,23 +662,13 @@ class RemoteSession:
             else:
                 jobs.append((remote, target, st.st_size or 0, st.st_atime, st.st_mtime))
 
-        for d in dirs:
-            os.makedirs(d, exist_ok=True)
+        def make_dir(path):
+            os.makedirs(path, exist_ok=True)
 
-        def get(src, dst, callback):
-            sftp.get(src, dst, callback=callback)
+        def get(src, dst, callback, atime, mtime):
+            atomic_get(sftp, src, dst, callback, (atime, mtime) if preserve_times else None)
 
-        def cleanup(dst):
-            try:
-                os.remove(dst)
-            except OSError:
-                pass
-
-        def set_times(dst, atime, mtime):
-            if atime is not None and mtime is not None:
-                os.utime(dst, (atime, mtime))
-
-        return _run_jobs(jobs, get, cleanup, set_times if preserve_times else None, progress, cancel_event)
+        return _run_jobs(dirs, make_dir, jobs, get, progress, cancel_event, on_error)
 
     def _plan_remote_dir(self, sftp, rdir, ldir, dirs, jobs, cancel_event) -> None:
         _check_cancel(cancel_event)
@@ -552,28 +708,87 @@ def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
         raise TransferCancelled()
 
 
-def _run_jobs(jobs: List[_Job], copy, cleanup, set_times, progress, cancel_event) -> int:
+def atomic_get(sftp, src: str, dst: str, callback, times) -> None:
+    """Download ``src`` to a temporary file next to ``dst``, then move it into place."""
+    tmp = os.path.join(os.path.dirname(dst), part_name(os.path.basename(dst)))
+    if os.path.isdir(dst) and not os.path.islink(dst):
+        raise IsADirectoryError(f"{dst} is a folder.")
+    try:
+        mode = stat.S_IMODE(os.stat(dst).st_mode)
+    except OSError:
+        mode = None
+    try:
+        # Create the file ourselves so it gets the usual permissions (0666 minus umask).
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        os.close(fd)
+        sftp.get(src, tmp, callback=callback)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        if times is not None and times[0] is not None and times[1] is not None:
+            os.utime(tmp, times)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _attempt(action: Callable[[], None], path: str, on_error: Optional[ErrorCallback], state: dict) -> bool:
+    """Run ``action``, asking ``on_error`` what to do if it fails. Returns False if skipped."""
+    while True:
+        try:
+            action()
+            return True
+        except TransferCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - handed to the caller's error callback
+            if on_error is None:
+                raise
+            answer = SKIP if state.get("skip_all") else on_error(path, exc)
+            if answer == RETRY:
+                continue
+            if answer in (SKIP, SKIP_ALL):
+                state["skip_all"] = state.get("skip_all") or answer == SKIP_ALL
+                state["result"].skipped.append((path, error_text(exc)))
+                return False
+            raise TransferAborted(state["result"], exc) from exc
+
+
+def _run_jobs(dirs: List[str], make_dir, jobs: List[_Job], copy, progress, cancel_event,
+              on_error: Optional[ErrorCallback] = None) -> TransferResult:
+    result = TransferResult(total=len(jobs))
+    state = {"result": result, "skip_all": False}
     total = sum(job[2] for job in jobs)
     done = 0
-    for src, dst, size, atime, mtime in jobs:
-        _check_cancel(cancel_event)
-        base = done
-
-        def callback(transferred, _size, base=base, dst=dst):
+    try:
+        skipped_dirs: List[str] = []
+        for d in dirs:
             _check_cancel(cancel_event)
-            if progress is not None:
-                progress(base + transferred, total, dst)
+            if not _attempt(lambda d=d: make_dir(d), d, on_error, state):
+                skipped_dirs.append(d.rstrip("/") + "/")
+        for src, dst, size, atime, mtime in jobs:
+            _check_cancel(cancel_event)
+            base = done
+            if any(dst.startswith(d) for d in skipped_dirs):
+                result.skipped.append((src, "its folder could not be created"))
+                done += size
+                continue
 
-        if progress is not None:
-            progress(base, total, dst)
-        try:
-            copy(src, dst, callback)
-        except TransferCancelled:
-            cleanup(dst)
-            raise
-        if set_times is not None:
-            set_times(dst, atime, mtime)
-        done += size
-        if progress is not None:
-            progress(done, total, dst)
-    return len(jobs)
+            def callback(transferred, _size, base=base, dst=dst):
+                _check_cancel(cancel_event)
+                if progress is not None:
+                    progress(base + transferred, total, dst)
+
+            if progress is not None:
+                progress(base, total, dst)
+            if _attempt(lambda: copy(src, dst, callback, atime, mtime), src, on_error, state):
+                result.copied += 1
+            done += size
+            if progress is not None:
+                progress(done, total, dst)
+    except TransferCancelled as exc:
+        exc.result = result
+        raise
+    return result

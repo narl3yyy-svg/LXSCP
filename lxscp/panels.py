@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
-from typing import List, Optional
+import time
+from typing import Callable, List, Optional
 
-from PyQt6.QtCore import QItemSelectionModel, QMimeData, QMimeDatabase, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QItemSelectionModel, QMimeData, QMimeDatabase, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -33,6 +35,10 @@ from lxscp.core import (
     remote_join,
     remote_parent,
 )
+from lxscp.dialogs import Worker
+
+# Called with (entries, None) on success or (None, error) on failure.
+ListingDone = Callable[[Optional[List[FileEntry]], Optional[BaseException]], None]
 
 MIME_TYPE = "application/x-lxscp-paths"
 COLUMNS = ["Name", "Size", "Type", "Changed", "Rights", "Owner"]
@@ -242,6 +248,9 @@ class FilePanel(QWidget):
         layout.addWidget(self.tree, 1)
         layout.addWidget(self.footer)
         self._entries: List[FileEntry] = []
+        self._request = 0  # bumped by every navigation; older listing results are ignored
+        self._last_ok = False
+        self.loading = False
 
     def eventFilter(self, obj, event):
         if obj is self.path_edit and event.type() == event.Type.FocusIn:
@@ -278,20 +287,65 @@ class FilePanel(QWidget):
 
     # -- navigation ------------------------------------------------------------
 
-    def navigate(self, path: str, select: Optional[List[str]] = None, show_errors: bool = True) -> bool:
-        if not self.is_available():
-            return False
+    def start_listing(self, path: str, done: ListingDone) -> None:
+        """List ``path`` and call ``done``. Local listings are synchronous; RemotePanel overrides this."""
         try:
             entries = self.list_entries(path)
         except Exception as exc:  # noqa: BLE001 - shown to the user
+            done(None, exc)
+            return
+        done(entries, None)
+
+    def navigate(self, path: str, select: Optional[List[str]] = None, show_errors: bool = True,
+                 on_error: Optional[Callable[[], None]] = None) -> bool:
+        """Show ``path``. ``on_error`` runs if it cannot be listed.
+
+        Returns False if the panel is unavailable or a synchronous listing failed; a
+        background listing returns True as soon as it has started.
+        """
+        if not self.is_available():
+            return False
+        self._request += 1
+        request = self._request
+        self._last_ok = True
+        self.set_loading(True)
+        self.start_listing(path, lambda entries, error: self._on_listed(
+            request, path, select or [], show_errors, on_error, entries, error))
+        return self._last_ok
+
+    def _on_listed(self, request, path, select, show_errors, on_error, entries, error) -> None:
+        if request != self._request:
+            return  # the user has gone somewhere else in the meantime
+        self.set_loading(False)
+        if error is not None:
+            self._last_ok = False
             self.path_edit.setText(self.current_path)
             if show_errors:
-                QMessageBox.warning(self, "Error", f"Cannot open '{path}':\n{exc}")
-            return False
+                QMessageBox.warning(self, "Error", f"Cannot open '{path}':\n{error}")
+            if on_error is not None:
+                on_error()
+            return
         self.current_path = path
         self.path_edit.setText(path)
-        self._populate(entries, select or [])
-        return True
+        self._populate(entries, select)
+        self.after_listing(request)
+
+    def after_listing(self, request: int) -> None:
+        """Hook run once a listing is shown."""
+
+    def set_loading(self, loading: bool) -> None:
+        """Show that a listing is in progress without blocking the window."""
+        self.loading = loading
+        # Disable the list area only: disabling the whole tree would move keyboard focus away.
+        self.tree.viewport().setEnabled(not loading)
+        if loading:
+            self.tree.viewport().setCursor(Qt.CursorShape.BusyCursor)
+        else:
+            self.tree.viewport().unsetCursor()
+        if loading:
+            self.footer.setText("Loading…")
+        else:
+            self._update_footer()
 
     def refresh(self) -> None:
         if not self.current_path:
@@ -300,13 +354,14 @@ class FilePanel(QWidget):
         current = self.tree.currentItem()
         if isinstance(current, EntryItem) and not current.is_parent and current.entry.name not in selected:
             selected.append(current.entry.name)
-        if not self.navigate(self.current_path, selected, show_errors=False):
-            # The folder disappeared; walk up until something works.
-            path = self.current_path
-            while not self.is_root(path):
-                path = self.parent_of(path)
-                if self.navigate(path, show_errors=False):
-                    return
+        self.navigate(self.current_path, selected, show_errors=False, on_error=lambda: self._walk_up(self.current_path))
+
+    def _walk_up(self, path: str) -> None:
+        """The folder disappeared: try its parents until one can be shown."""
+        if self.is_root(path):
+            return
+        parent = self.parent_of(path)
+        self.navigate(parent, show_errors=False, on_error=lambda: self._walk_up(parent))
 
     def go_up(self) -> None:
         if self.current_path and not self.is_root(self.current_path):
@@ -318,6 +373,8 @@ class FilePanel(QWidget):
             self.navigate(self.home_path())
 
     def clear(self) -> None:
+        self._request += 1  # drop any listing still in flight
+        self.set_loading(False)
         self.tree.clear()
         self.current_path = ""
         self.path_edit.clear()
@@ -330,7 +387,7 @@ class FilePanel(QWidget):
             self.navigate(self.resolve(text))
 
     def _on_item_activated(self, item: QTreeWidgetItem, _column: int) -> None:
-        if not isinstance(item, EntryItem):
+        if not isinstance(item, EntryItem) or self.loading:
             return
         if item.is_parent:
             self.go_up()
@@ -350,7 +407,13 @@ class FilePanel(QWidget):
             self._icons[key] = QIcon.fromTheme(key, self.style().standardIcon(fallback))
         return self._icons[key]
 
-    def _populate(self, entries: List[FileEntry], select: List[str]) -> None:
+    def _current_names(self) -> tuple:
+        """Names of the selected entries and of the focused one, to restore after a repaint."""
+        selected = [e.name for e in self.selected_entries()]
+        focused = self.focused_entry()
+        return selected, focused.name if focused else None
+
+    def _populate(self, entries: List[FileEntry], select: List[str], focus: Optional[str] = None) -> None:
         self._entries = entries
         self.tree.setSortingEnabled(False)
         self.tree.clear()
@@ -369,12 +432,15 @@ class FilePanel(QWidget):
 
         wanted = set(select)
         first = None
+        focused = None
         for item in items:
             if item.entry.name in wanted:
                 item.setSelected(True)
                 if first is None:
                     first = item
-        current = first or self.tree.topLevelItem(0)
+            if focus is not None and item.entry.name == focus:
+                focused = item
+        current = focused or first or self.tree.topLevelItem(0)
         if current is not None:
             self.tree.setCurrentItem(current, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
             self.tree.scrollToItem(current)
@@ -435,15 +501,75 @@ class LocalPanel(FilePanel):
 
 
 class RemotePanel(FilePanel):
+    """Remote file list. Listings run in background threads so a slow server never freezes the window."""
+
     def __init__(self, session: RemoteSession, parent=None):
         super().__init__("remote", "Remote:", parent)
         self.session = session
+        self._workers: set = set()
 
     def is_available(self):
         return self.session.is_connected()
 
     def list_entries(self, path):
         return self.session.list_dir(path)
+
+    def _start_worker(self, fn, on_success, on_failure) -> Worker:
+        worker = Worker(fn, self)
+        worker.succeeded.connect(on_success)
+        worker.failed.connect(on_failure)
+        self._workers.add(worker)
+
+        def finished():
+            self._workers.discard(worker)
+            worker.deleteLater()
+
+        worker.finished.connect(finished)
+        worker.start()
+        return worker
+
+    def start_listing(self, path, done):
+        # Symlinks are resolved after the first paint (see after_listing), not one by one up front.
+        self._start_worker(lambda _w: self.session.list_dir(path, resolve_links=False),
+                           lambda entries: done(entries, None),
+                           lambda error: done(None, error))
+
+    def after_listing(self, request):
+        pending = [dataclasses.replace(e) for e in self._entries if e.link_pending]
+        if not pending:
+            return
+
+        def resolved(changed):
+            if request != self._request:
+                return
+            by_name = {e.name: e for e in changed}
+            entries = [by_name.get(e.name, e) for e in self._entries]
+            selected, focus = self._current_names()
+            self._populate(entries, selected, focus)
+
+        self._start_worker(lambda _w: self.session.resolve_links(pending), resolved, lambda _error: None)
+
+    def wait_idle(self, timeout: float = 10.0) -> None:
+        """Process events until no background work is left (used by tests and on shutdown)."""
+        deadline = time.monotonic() + timeout
+        while (self._workers or self.loading) and time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            time.sleep(0.002)
+        QCoreApplication.processEvents()
+
+    def shutdown(self, timeout_ms: int = 3000) -> None:
+        """Drop pending results and wait for background listings to end (before the window closes)."""
+        self._request += 1
+        for worker in list(self._workers):
+            worker.wait(timeout_ms)
+
+    def _on_item_activated(self, item, column):
+        if isinstance(item, EntryItem) and not item.is_parent and item.entry.link_pending and not self.loading:
+            # Not resolved yet: try it as a folder, and open it as a file if that fails.
+            entry = item.entry
+            self.navigate(entry.path, show_errors=False, on_error=lambda: self.file_opened.emit(entry))
+            return
+        super()._on_item_activated(item, column)
 
     def parent_of(self, path):
         return remote_parent(path)

@@ -19,6 +19,25 @@ def isolated_config(tmp_path, monkeypatch):
     return tmp_path / "config"
 
 
+@pytest.fixture(autouse=True)
+def fake_trash(tmp_path, monkeypatch):
+    """Never move test files into the real desktop trash: 'trash' them into tmp_path/trash."""
+    from PyQt6.QtCore import QFile
+
+    trash = tmp_path / "trash"
+    trashed = []
+
+    def move_to_trash(path):
+        trash.mkdir(exist_ok=True)
+        dest = str(trash / f"{len(trashed)}-{os.path.basename(path)}")
+        os.rename(path, dest)
+        trashed.append(path)
+        return True, dest
+
+    monkeypatch.setattr(QFile, "moveToTrash", staticmethod(move_to_trash))
+    return trashed
+
+
 @pytest.fixture
 def remote_root(tmp_path):
     root = tmp_path / "remote"

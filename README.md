@@ -18,10 +18,20 @@ between them over SSH/SFTP.
 - Host key verification: unknown keys show the SHA256 fingerprint and must be accepted;
   changed keys are refused (keys from `~/.ssh/known_hosts` are trusted automatically)
 - Upload / download of files and whole folders, with a progress dialog, speed, and **Cancel**
+- **Safe transfers**: files are written to a temporary `.name.lxscp-part` file and only moved over the
+  target once complete, so a dropped connection or a full disk never leaves a half-written file behind.
+  Overwriting a file keeps its permissions
+- If one file in a batch fails you choose **Retry**, **Skip**, **Skip all** or **Abort**, and get a
+  summary of what was copied and skipped at the end
 - Drag & drop between the panels, and from your file manager onto the remote panel
 - Overwrite confirmation; timestamps are preserved
 - Rename, delete (recursive), create folder, properties with **chmod** (checkboxes or octal)
-- **Edit remote files**: opens a copy in your default application and uploads it back every time you save
+- Local deletes go to the **trash**; `Shift+Delete` deletes permanently. Remote deletes are always
+  permanent (servers have no trash) and the confirmation says so
+- **Edit remote files**: opens a copy in your default application and uploads it back every time you save.
+  If someone changed the file on the server in the meantime, LXSCP asks whether to overwrite it, download
+  their version and reopen it, or cancel
+- Remote folders load in the background, so a slow server never freezes the window
 - Path bar, parent/home/refresh buttons, sortable columns (folders always first)
 - Open a session from the command line: `lxscp sftp://user@host:2222/var/www`
 
@@ -34,7 +44,8 @@ between them over SSH/SFTP.
 | Edit / open file | `F4` | `fn+F4` |
 | Rename | `F2` | `fn+F2` |
 | New folder | `F7` | `fn+F7` |
-| Delete | `F8` / `Delete` | `Cmd+Delete` |
+| Delete (local: to the trash) | `F8` / `Delete` | `Cmd+Delete` |
+| Delete permanently | `Shift+Delete` / `Shift+F8` | `fn+Shift+Delete` |
 | Properties / permissions | `F9` / `Ctrl+I` | `Cmd+I` |
 | Refresh | `Ctrl+R` | `Cmd+R` |
 | Parent directory | `Backspace` / `Alt+Up` | `Cmd+Up` |

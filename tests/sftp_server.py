@@ -49,7 +49,7 @@ class _Handle(SFTPHandle):
             return SFTPServer.convert_errno(e.errno)
 
 
-def make_sftp_interface(root: str):
+def make_sftp_interface(root: str, with_posix_rename: bool = True):
     class _SFTP(SFTPServerInterface):
         ROOT = root
 
@@ -121,6 +121,14 @@ def make_sftp_interface(root: str):
                 return SFTPServer.convert_errno(e.errno)
             return SFTP_OK
 
+        if with_posix_rename:
+            def posix_rename(self, oldpath, newpath):
+                try:
+                    os.replace(self._real(oldpath), self._real(newpath))
+                except OSError as e:
+                    return SFTPServer.convert_errno(e.errno)
+                return SFTP_OK
+
         def mkdir(self, path, attr):
             try:
                 os.mkdir(self._real(path))
@@ -161,8 +169,9 @@ def make_sftp_interface(root: str):
 
 
 class SFTPTestServer:
-    def __init__(self, root: str):
+    def __init__(self, root: str, posix_rename: bool = True):
         self.root = root
+        self.posix_rename = posix_rename
         self.host_key = paramiko.RSAKey.generate(2048)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -182,7 +191,7 @@ class SFTPTestServer:
                 return
             transport = paramiko.Transport(conn)
             transport.add_server_key(self.host_key)
-            transport.set_subsystem_handler("sftp", SFTPServer, make_sftp_interface(self.root))
+            transport.set_subsystem_handler("sftp", SFTPServer, make_sftp_interface(self.root, self.posix_rename))
             try:
                 transport.start_server(server=_Server())
             except Exception:

@@ -42,12 +42,15 @@ class Worker(QThread):
     progress = pyqtSignal(object, object, str)  # done, total, current item
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(object)
+    _gui_call = pyqtSignal(object)
 
     def __init__(self, fn: Callable[["Worker"], object], parent=None):
         super().__init__(parent)
         self._fn = fn
         self.cancel_event = threading.Event()
         self._last_report = 0.0
+        # The QThread object lives in the GUI thread, so this runs queued on the GUI thread.
+        self._gui_call.connect(self._run_gui_call, Qt.ConnectionType.QueuedConnection)
 
     def run(self):
         try:
@@ -56,6 +59,27 @@ class Worker(QThread):
             self.failed.emit(exc)
         else:
             self.succeeded.emit(result)
+
+    def call_in_gui(self, fn: Callable[[], object]) -> object:
+        """Run ``fn`` on the GUI thread and wait for its result (e.g. to ask the user something)."""
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        box: dict = {}
+        done = threading.Event()
+        self._gui_call.emit((fn, box, done))
+        done.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def _run_gui_call(self, call) -> None:
+        fn, box, done = call
+        try:
+            box["result"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the worker thread
+            box["error"] = exc
+        finally:
+            done.set()
 
     def report(self, done: int, total: int, name: str) -> None:
         now = time.monotonic()

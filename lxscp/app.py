@@ -8,10 +8,10 @@ import posixpath
 import shutil
 import sys
 import tempfile
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import paramiko
-from PyQt6.QtCore import QFileSystemWatcher, QSettings, Qt, QTimer, QUrl
+from PyQt6.QtCore import QFile, QFileSystemWatcher, QSettings, Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -28,11 +28,18 @@ from PyQt6.QtWidgets import (
 
 from lxscp import __version__
 from lxscp.core import (
+    ABORT,
+    RETRY,
+    SKIP,
+    SKIP_ALL,
     FileEntry,
     RemoteSession,
+    TransferAborted,
     TransferCancelled,
+    TransferResult,
     UnknownHostKey,
     delete_local,
+    error_text,
     parse_sftp_url,
     remote_parent,
     trust_host_key,
@@ -43,6 +50,16 @@ from lxscp.sites import SiteStore
 
 APP_NAME = "LXSCP"
 ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+
+
+def move_to_trash(path: str) -> bool:
+    """Move a local file or folder to the desktop trash. Returns False if there is no trash for it."""
+    ok, _trashed = QFile.moveToTrash(path)
+    return bool(ok)
+
+
+# Answers of ask_edit_conflict().
+OVERWRITE, RELOAD, CANCEL = "overwrite", "reload", "cancel"
 
 
 def app_icon() -> QIcon:
@@ -88,6 +105,8 @@ class MainWindow(QMainWindow):
         # Remote files opened for editing: local temp path -> remote path.
         self.edited: Dict[str, str] = {}
         self.edit_mtimes: Dict[str, float] = {}
+        # Remote (mtime, size) of each edited file when we last downloaded or uploaded it.
+        self.edit_remote_state: Dict[str, Tuple[float, int]] = {}
         self.edit_dirs: List[str] = []
         self.watcher = QFileSystemWatcher(self)
         self.watcher.fileChanged.connect(self._on_edited_file_changed)
@@ -145,7 +164,10 @@ class MainWindow(QMainWindow):
                                      "Open the file; remote files are uploaded back when saved (F4)")
         self.act_rename = self._action("&Rename", self.rename_focused, "F2", "edit-rename", None, "Rename (F2)")
         self.act_delete = self._action("&Delete", self.delete_selected, ["F8", "Delete", "Ctrl+Backspace"], "edit-delete", SP.SP_TrashIcon,
-                                       "Delete (F8)")
+                                       "Delete (F8); local files go to the trash")
+        self.act_delete_permanently = self._action("Delete &Permanently", self.delete_permanently,
+                                                   ["Shift+Delete", "Shift+F8"], "edit-delete-shred", None,
+                                                   "Delete without using the trash (Shift+Delete)")
         self.act_mkdir = self._action("&New Folder...", self.create_folder, "F7", "folder-new", SP.SP_FileDialogNewFolder,
                                       "Create a folder (F7)")
         self.act_props = self._action("&Properties", self.show_properties, ["F9", "Ctrl+I"], "document-properties",
@@ -163,7 +185,7 @@ class MainWindow(QMainWindow):
         m = bar.addMenu("&Files")
         m.addActions([self.act_edit, self.act_copy, self.act_upload, self.act_download])
         m.addSeparator()
-        m.addActions([self.act_rename, self.act_delete, self.act_mkdir, self.act_props])
+        m.addActions([self.act_rename, self.act_delete, self.act_delete_permanently, self.act_mkdir, self.act_props])
         m = bar.addMenu("&View")
         m.addAction(self.act_refresh)
         m = bar.addMenu("&Help")
@@ -190,7 +212,10 @@ class MainWindow(QMainWindow):
         else:
             menu.addActions([self.act_edit, self.act_download])
         menu.addSeparator()
-        menu.addActions([self.act_rename, self.act_delete, self.act_mkdir, self.act_props])
+        menu.addActions([self.act_rename, self.act_delete])
+        if panel is self.local:
+            menu.addAction(self.act_delete_permanently)
+        menu.addActions([self.act_mkdir, self.act_props])
         menu.addSeparator()
         menu.addAction(self.act_refresh)
         menu.exec(panel.tree.viewport().mapToGlobal(pos))
@@ -241,6 +266,38 @@ class MainWindow(QMainWindow):
 
     def show_error(self, title: str, text: str) -> None:
         QMessageBox.critical(self, title, text)
+
+    def ask_choice(self, title: str, text: str, choices: List[Tuple[str, str]], icon=QMessageBox.Icon.Question) -> str:
+        """Ask with custom buttons; ``choices`` are (answer, button text). The last one is the Escape answer."""
+        box = QMessageBox(icon, title, text, parent=self)
+        buttons = {}
+        for answer, label in choices:
+            buttons[box.addButton(label, QMessageBox.ButtonRole.ActionRole)] = answer
+        escape = next(b for b, a in buttons.items() if a == choices[-1][0])
+        box.setEscapeButton(escape)
+        box.setDefaultButton(next(iter(buttons)))
+        box.exec()
+        return buttons.get(box.clickedButton(), choices[-1][0])
+
+    def ask_transfer_error(self, title: str, path: str, message: str) -> str:
+        """A file in a batch failed: RETRY, SKIP, SKIP_ALL or ABORT."""
+        return self.ask_choice(f"{title} - error", f"Could not copy '{path}':\n\n{message}",
+                               [(RETRY, "Retry"), (SKIP, "Skip"), (SKIP_ALL, "Skip all"), (ABORT, "Abort")],
+                               QMessageBox.Icon.Warning)
+
+    def ask_edit_conflict(self, remote_path: str, deleted: bool) -> str:
+        """The remote copy of an edited file changed meanwhile: OVERWRITE, RELOAD or CANCEL."""
+        if deleted:
+            return self.ask_choice("File deleted on the server",
+                                   f"'{remote_path}' was deleted on the server while you were editing it.\n\n"
+                                   f"Upload your version anyway?",
+                                   [(OVERWRITE, "Upload mine"), (CANCEL, "Cancel")], QMessageBox.Icon.Warning)
+        return self.ask_choice("File changed on the server",
+                               f"'{remote_path}' was changed on the server after you opened it.\n\n"
+                               f"Overwrite it with your version, or download their version and reopen it "
+                               f"(your changes are then lost)?",
+                               [(OVERWRITE, "Overwrite"), (RELOAD, "Download theirs and reopen"), (CANCEL, "Cancel")],
+                               QMessageBox.Icon.Warning)
 
     # ------------------------------------------------------------------ session
 
@@ -328,8 +385,7 @@ class MainWindow(QMainWindow):
             self._remember_prompted_secrets(params)
         self.last_login = params
         remote_dir = params.get("remote_dir") or self.session.home
-        if not self.remote.navigate(remote_dir):
-            self.remote.navigate(self.session.home)
+        self.remote.navigate(remote_dir, on_error=lambda: self.remote.navigate(self.session.home))
         local_dir = os.path.expanduser(params.get("local_dir") or "")
         if local_dir and os.path.isdir(local_dir):
             self.local.navigate(local_dir)
@@ -356,20 +412,53 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ transfers
 
-    def _run(self, title: str, fn):
-        """Run fn(worker) with a progress dialog. Returns True on success."""
+    def _call(self, title: str, fn) -> Tuple[bool, object]:
+        """Run fn(worker) with a progress dialog. Returns (succeeded, result)."""
         self.busy = True
         try:
-            _result, error = run_worker_modal(self, title, fn)
+            result, error = run_worker_modal(self, title, fn)
         finally:
             self.busy = False
         if isinstance(error, TransferCancelled):
             self.statusBar().showMessage(f"{title}: cancelled", 5000)
-            return False
+            return False, None
         if error is not None:
-            self.show_error(f"{title} failed", str(error) or error.__class__.__name__)
-            return False
-        return True
+            self.show_error(f"{title} failed", error_text(error))
+            return False, None
+        return True, result
+
+    def _run(self, title: str, fn) -> bool:
+        return self._call(title, fn)[0]
+
+    def _error_handler(self, worker, title: str):
+        """Per-file error callback for a transfer running in ``worker``: asks on the GUI thread."""
+        def on_error(path: str, error: BaseException) -> str:
+            return worker.call_in_gui(lambda: self.ask_transfer_error(title, path, error_text(error)))
+        return on_error
+
+    def _transfer(self, title: str, fn: Callable) -> Optional[TransferResult]:
+        """Run ``fn(worker, on_error)`` (an upload or download) and report how it went.
+
+        Returns the TransferResult, or None if it was cancelled, aborted or failed outright.
+        """
+        self.busy = True
+        try:
+            result, error = run_worker_modal(self, title, lambda w: fn(w, self._error_handler(w, title)))
+        finally:
+            self.busy = False
+        if isinstance(error, TransferCancelled):
+            copied = error.result.copied if error.result else 0
+            self.statusBar().showMessage(f"{title}: cancelled after {copied} file(s)", 5000)
+            return None
+        if isinstance(error, TransferAborted):
+            self.show_error(f"{title} stopped", f"{error.result.summary()}\n\nStopped at: {error}")
+            return None
+        if error is not None:
+            self.show_error(f"{title} failed", error_text(error))
+            return None
+        if result.skipped:
+            self.show_error(f"{title} finished with errors", result.summary())
+        return result
 
     def transfer_active(self):
         if self.active_panel is self.local:
@@ -408,19 +497,29 @@ class MainWindow(QMainWindow):
             if not remote_dir:
                 return False
             remote_dir = self.remote.resolve(remote_dir.strip())
+        # Look at the target folder off the GUI thread; it can be slow on a bad link.
+        self.busy = True
         try:
-            existing = {e.name for e in self.session.list_dir(remote_dir)}
-        except Exception as exc:  # noqa: BLE001
-            self.show_error("Upload failed", f"Cannot open remote directory '{remote_dir}':\n{exc}")
+            listing, error = run_worker_modal(self, "Checking remote folder",
+                                              lambda w: self.session.list_dir(remote_dir, resolve_links=False))
+        finally:
+            self.busy = False
+        if isinstance(error, TransferCancelled):
             return False
+        if error is not None:
+            self.show_error("Upload failed", f"Cannot open remote directory '{remote_dir}':\n{error_text(error)}")
+            return False
+        existing = {e.name for e in listing}
         conflicts = sorted({os.path.basename(p.rstrip(os.sep)) for p in paths} & existing)
         if conflicts and not self._confirm_overwrite(conflicts):
             return False
-        ok = self._run("Uploading", lambda w: self.session.upload(paths, remote_dir, w.report, w.cancel_event))
+        result = self._transfer("Uploading", lambda w, on_error: self.session.upload(
+            paths, remote_dir, w.report, w.cancel_event, on_error=on_error))
         self.remote.refresh()
-        if ok:
-            self.statusBar().showMessage(f"Uploaded {self._describe(paths)} to {remote_dir}", 5000)
-        return ok
+        if result is not None:
+            self.statusBar().showMessage(f"Uploaded {self._describe(paths)} to {remote_dir} "
+                                         f"({result.copied} copied, {len(result.skipped)} skipped)", 5000)
+        return result is not None and not result.skipped
 
     def download(self, paths: List[str], local_dir: str, ask_target: bool = True) -> bool:
         if self.busy or not paths or not self._ensure_connected():
@@ -436,11 +535,13 @@ class MainWindow(QMainWindow):
         conflicts = sorted(posixpath.basename(p) for p in paths if os.path.lexists(os.path.join(local_dir, posixpath.basename(p))))
         if conflicts and not self._confirm_overwrite(conflicts):
             return False
-        ok = self._run("Downloading", lambda w: self.session.download(paths, local_dir, w.report, w.cancel_event))
+        result = self._transfer("Downloading", lambda w, on_error: self.session.download(
+            paths, local_dir, w.report, w.cancel_event, on_error=on_error))
         self.local.refresh()
-        if ok:
-            self.statusBar().showMessage(f"Downloaded {self._describe(paths)} to {local_dir}", 5000)
-        return ok
+        if result is not None:
+            self.statusBar().showMessage(f"Downloaded {self._describe(paths)} to {local_dir} "
+                                         f"({result.copied} copied, {len(result.skipped)} skipped)", 5000)
+        return result is not None and not result.skipped
 
     def _confirm_overwrite(self, names: List[str]) -> bool:
         shown = "\n".join(names[:10]) + ("\n..." if len(names) > 10 else "")
@@ -507,23 +608,50 @@ class MainWindow(QMainWindow):
         panel.navigate(panel.current_path, [new_name])
 
     def delete_selected(self):
+        """Delete: local items go to the trash, remote ones are deleted permanently."""
+        self._delete(permanent=False)
+
+    def delete_permanently(self):
+        """Shift+Delete: delete without using the trash."""
+        self._delete(permanent=True)
+
+    def _delete(self, permanent: bool):
         panel = self.active_panel
         entries = panel.target_entries()
         if not entries or not self._remote_ok(panel):
             return
         what = f"'{entries[0].name}'" if len(entries) == 1 else f"{len(entries)} items"
-        where = "local" if panel is self.local else "remote"
-        if not self.confirm("Confirm delete", f"Permanently delete {what} from the {where} side?\n"
-                                              f"Folders are deleted with all their contents."):
-            return
         paths = [e.path for e in entries]
-        if panel is self.local:
-            try:
-                delete_local(paths)
-            except Exception as exc:  # noqa: BLE001
-                self.show_error("Delete", str(exc))
-        else:
+        if panel is not self.local:
+            if not self.confirm("Confirm delete",
+                                f"Permanently delete {what} from the remote server?\n\n"
+                                f"This cannot be undone: the server has no trash. "
+                                f"Folders are deleted with all their contents."):
+                return
             self._run("Deleting", lambda w: self.session.delete(paths, w.cancel_event))
+            panel.refresh()
+            return
+        if permanent:
+            if not self.confirm("Confirm delete", f"Permanently delete {what} from the local side?\n"
+                                                  f"Folders are deleted with all their contents."):
+                return
+            failed = paths
+        else:
+            if not self.confirm("Confirm delete", f"Move {what} to the trash?"):
+                return
+            failed = [p for p in paths if not move_to_trash(p)]
+            if failed:
+                names = "\n".join(os.path.basename(p) for p in failed[:10]) + ("\n..." if len(failed) > 10 else "")
+                if not self.confirm("Cannot move to trash",
+                                    f"These items could not be moved to the trash (this file system may not "
+                                    f"have one):\n\n{names}\n\nDelete them permanently instead? "
+                                    f"This cannot be undone."):
+                    panel.refresh()
+                    return
+        try:
+            delete_local(failed)
+        except Exception as exc:  # noqa: BLE001
+            self.show_error("Delete", str(exc))
         panel.refresh()
 
     def show_properties(self):
@@ -571,11 +699,18 @@ class MainWindow(QMainWindow):
             return
         tmp_dir = tempfile.mkdtemp(prefix="lxscp-edit-")
         self.edit_dirs.append(tmp_dir)
-        if not self._run("Downloading", lambda w: self.session.download([entry.path], tmp_dir, w.report, w.cancel_event)):
+
+        def work(w):
+            self.session.download([entry.path], tmp_dir, w.report, w.cancel_event)
+            return self.session.stat(entry.path)
+
+        ok, remote = self._call("Downloading", work)
+        if not ok:
             return
         local_path = os.path.join(tmp_dir, entry.name)
         self.edited[local_path] = entry.path
         self.edit_mtimes[local_path] = os.path.getmtime(local_path)
+        self.edit_remote_state[local_path] = (remote.mtime, remote.size)
         self.watcher.addPath(local_path)
         QDesktopServices.openUrl(QUrl.fromLocalFile(local_path))
         self.statusBar().showMessage(
@@ -605,12 +740,48 @@ class MainWindow(QMainWindow):
             if not self.session.is_connected():
                 self.statusBar().showMessage(f"Not connected - cannot upload {os.path.basename(local_path)}", 8000)
                 continue
-            target_dir = remote_parent(remote_path)
-            if self._run("Uploading", lambda w: self.session.upload([local_path], target_dir, w.report, w.cancel_event)):
-                self.edit_mtimes[local_path] = mtime
-                self.statusBar().showMessage(f"Uploaded {remote_path}", 5000)
-                if self.remote.current_path == target_dir:
-                    self.remote.refresh()
+            self._save_edited_file(local_path, remote_path, mtime)
+
+    def _save_edited_file(self, local_path: str, remote_path: str, mtime: float) -> None:
+        """Upload an edited file, first checking nobody changed the remote copy in the meantime."""
+        target_dir = remote_parent(remote_path)
+        known = self.edit_remote_state.get(local_path)
+
+        def work(w):
+            try:
+                current = self.session.stat(remote_path)
+            except FileNotFoundError:
+                current = None
+            if current is None or (known is not None and (current.mtime, current.size) != known):
+                choice = w.call_in_gui(lambda: self.ask_edit_conflict(remote_path, deleted=current is None))
+                if choice == CANCEL:
+                    return CANCEL, None
+                if choice == RELOAD:
+                    self.session.download([remote_path], os.path.dirname(local_path), w.report, w.cancel_event)
+                    return RELOAD, self.session.stat(remote_path)
+            # The upload goes to a temporary file first and replaces the original only when complete.
+            self.session.upload([local_path], target_dir, w.report, w.cancel_event)
+            return OVERWRITE, self.session.stat(remote_path)
+
+        ok, outcome = self._call("Uploading", work)
+        if not ok:
+            return
+        action, remote = outcome
+        if action == CANCEL:
+            self.statusBar().showMessage(f"Not uploaded: {remote_path} changed on the server", 8000)
+            return
+        self.edit_remote_state[local_path] = (remote.mtime, remote.size)
+        if action == RELOAD:
+            self.edit_mtimes[local_path] = os.path.getmtime(local_path)
+            if local_path not in self.watcher.files():
+                self.watcher.addPath(local_path)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(local_path))
+            self.statusBar().showMessage(f"Reopened the server's version of {remote_path}", 8000)
+            return
+        self.edit_mtimes[local_path] = mtime
+        self.statusBar().showMessage(f"Uploaded {remote_path}", 5000)
+        if self.remote.current_path == target_dir:
+            self.remote.refresh()
 
     # ------------------------------------------------------------------ shutdown
 
@@ -622,6 +793,7 @@ class MainWindow(QMainWindow):
         if self.local.current_path:
             self.settings.setValue("local_dir", self.local.current_path)
         self.session.disconnect()
+        self.remote.shutdown()
         for path in self.edit_dirs:
             shutil.rmtree(path, ignore_errors=True)
         super().closeEvent(event)
