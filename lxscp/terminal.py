@@ -32,8 +32,8 @@ def ssh_command(username: str, host: str, port: int, remote_dir: str,
 
 
 def terminal_argv(command: Sequence[str], env: Optional[Mapping[str, str]] = None,
-                  which: Callable[[str], Optional[str]] = shutil.which,
-                  platform: str = sys.platform) -> List[str]:
+                  which: Optional[Callable[[str], Optional[str]]] = None,
+                  platform: Optional[str] = None) -> List[str]:
     """The command line that opens a terminal window running ``command``.
 
     Linux: $TERMINAL, then x-terminal-emulator, gnome-terminal, konsole, xterm.
@@ -41,6 +41,8 @@ def terminal_argv(command: Sequence[str], env: Optional[Mapping[str, str]] = Non
     Raises FileNotFoundError when no terminal can be found.
     """
     env = os.environ if env is None else env
+    which = which or shutil.which  # looked up now, so tests can replace it
+    platform = platform or current_platform()
     if platform == "darwin":
         return ["open", "-a", "Terminal", _command_script(command)]
     custom = (env.get("TERMINAL") or "").strip()
@@ -52,6 +54,10 @@ def terminal_argv(command: Sequence[str], env: Optional[Mapping[str, str]] = Non
         if which(name):
             return [name] + _run_flag(name) + list(command)
     raise FileNotFoundError("No terminal program found. Set the TERMINAL environment variable to your terminal.")
+
+
+def current_platform() -> str:
+    return sys.platform
 
 
 def _run_flag(program: str) -> List[str]:

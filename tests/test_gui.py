@@ -1014,6 +1014,7 @@ def test_open_ssh_terminal_here(window, sftp_server, remote_root, monkeypatch):
     monkeypatch.setattr(window, "launch", launched.append)
     monkeypatch.setenv("TERMINAL", "xterm")
     monkeypatch.setattr("lxscp.terminal.shutil.which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr("lxscp.terminal.current_platform", lambda: "linux")  # same result on a Mac runner
     (remote_root / "my dir").mkdir()
     assert connect(window, sftp_server)
     select(window.remote, "my dir")
