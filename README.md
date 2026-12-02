@@ -40,6 +40,16 @@ between them over SSH/SFTP.
   If someone changed the file on the server in the meantime, LXSCP asks whether to overwrite it, download
   their version and reopen it, or cancel
 - Remote folders load in the background, so a slow server never freezes the window
+- **Tabs**: open several sessions at once (`Ctrl+T`). Each tab has its own connection, local and remote
+  panels and transfer queue; the tab bar appears once a second session is open. *New Session* while
+  connected opens the new session in a tab
+- **Filter** the list by typing (or `Ctrl+F`); `Esc` clears it. **Show hidden files** toggles dot
+  files (`Ctrl+H`, remembered)
+- **Bookmarks** of remote folders, saved per site (the bookmark button next to the remote path, or `Ctrl+B`)
+- Right-click: **Copy Path**, **Copy sftp:// URL**, **Open Containing Folder** (local) and
+  **Open SSH Terminal Here** (`Ctrl+P`), which starts your terminal with `ssh` in that remote folder
+  (`$TERMINAL`, then x-terminal-emulator, gnome-terminal, konsole or xterm; Terminal.app on macOS),
+  passing the port and ProxyJump hosts
 - **Compare Directories** (`Ctrl+=`) marks what is only on one side, newer, older or a different size,
   with a colour and a label in a *Compare* column (optionally including subfolders)
 - **Synchronize** (`Ctrl+S`): local → remote, remote → local, or both ways (newest wins), with a
@@ -72,6 +82,11 @@ between them over SSH/SFTP.
 | Parent directory | `Backspace` / `Alt+Up` | `Cmd+Up` |
 | Open folder / file | `Enter` | `Return` |
 | Switch panel | `Tab` | `Tab` |
+| Filter the list | type, or `Ctrl+F` (`Esc` clears) | type, or `Cmd+F` |
+| Show / hide hidden files | `Ctrl+H` | `Cmd+Shift+.` |
+| Bookmark the remote folder | `Ctrl+B` | `Cmd+B` |
+| Open SSH terminal here | `Ctrl+P` | `Cmd+P` |
+| New tab / close tab | `Ctrl+T` / `Ctrl+W` | `Cmd+T` / `Cmd+W` |
 | Quit | `Ctrl+Q` | `Cmd+Q` |
 
 On Mac laptops the F-keys need the `fn` key unless *Use F1, F2, etc. keys as standard function keys*
@@ -225,9 +240,9 @@ python3 -m venv .venv
 
 | | Linux | macOS |
 | --- | --- | --- |
-| Saved sites, accepted host keys | `~/.config/lxscp/` | `~/.config/lxscp/` |
+| Saved sites (with their bookmarks), accepted host keys | `~/.config/lxscp/` | `~/.config/lxscp/` |
 | Saved passwords and passphrases | desktop keyring (GNOME Keyring / KWallet) | Keychain |
-| Window size and last folder | `~/.config/lxscp/lxscp.conf` | `~/Library/Preferences/com.lxscp.lxscp.plist` |
+| Window size and layout, last folder, show hidden files, compare subfolders | `~/.config/lxscp/lxscp.conf` | `~/Library/Preferences/com.lxscp.lxscp.plist` |
 
 If no keyring is available, saved passwords fall back to `~/.config/lxscp/passwords.json`, readable
 only by your user. `--uninstall` keeps all of these; `--purge` deletes them.

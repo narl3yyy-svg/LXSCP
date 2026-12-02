@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QStyle,
     QToolButton,
@@ -151,9 +152,19 @@ class FileTree(QTreeWidget):
         self.setColumnWidth(COMPARE_COLUMN, 130)
         self.setColumnHidden(COMPARE_COLUMN, True)  # shown while comparison marks are on
 
+    typed = pyqtSignal(str)  # printable text typed while the list has focus (starts the filter)
+
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self.focused.emit()
+
+    def keyPressEvent(self, event):
+        text = event.text()
+        modifiers = event.modifiers() & ~Qt.KeyboardModifier.ShiftModifier & ~Qt.KeyboardModifier.KeypadModifier
+        if text and text.isprintable() and not text.isspace() and modifiers == Qt.KeyboardModifier.NoModifier:
+            self.typed.emit(text)
+            return
+        super().keyPressEvent(event)
 
     # -- drag ------------------------------------------------------------------
 
@@ -271,13 +282,27 @@ class FilePanel(QWidget):
             QShortcut(QKeySequence(key), self.tree,
                       context=Qt.ShortcutContext.WidgetShortcut).activated.connect(self.go_up)
 
+        # Type-to-filter: Ctrl+F, or just start typing in the list. Escape clears it.
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter (Esc to clear)")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        self.filter_edit.setVisible(False)
+        self.filter_edit.installEventFilter(self)
+        self.tree.typed.connect(self.start_filter)
+        QShortcut(QKeySequence("Ctrl+F"), self, context=Qt.ShortcutContext.WidgetWithChildrenShortcut
+                  ).activated.connect(lambda: self.start_filter(""))
+        self.show_hidden = True
+
         self.footer = QLabel("")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
         layout.addLayout(header)
+        layout.addWidget(self.filter_edit)
         layout.addWidget(self.tree, 1)
         layout.addWidget(self.footer)
-        self._entries: List[FileEntry] = []
+        self._entries: List[FileEntry] = []  # what is shown (hidden files left out if they are off)
+        self._all_entries: List[FileEntry] = []  # everything in the folder
         self._marks: dict = {}  # name -> mark key, for the folder in self._marks_path
         self._marks_path = ""
         self._request = 0  # bumped by every navigation; older listing results are ignored
@@ -287,7 +312,58 @@ class FilePanel(QWidget):
     def eventFilter(self, obj, event):
         if obj is self.path_edit and event.type() == event.Type.FocusIn:
             self.activated.emit()
+        if obj is self.filter_edit and event.type() == event.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.clear_filter()
+                self.tree.setFocus()
+                return True
+            if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.tree.setFocus()
+                if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    item = self.tree.currentItem()
+                    if item is not None and not item.isHidden():
+                        self._on_item_activated(item, 0)
+                return True
         return super().eventFilter(obj, event)
+
+    # -- filter and hidden files -------------------------------------------------
+
+    def start_filter(self, text: str = "") -> None:
+        self.filter_edit.setVisible(True)
+        self.filter_edit.setFocus()
+        if text:
+            self.filter_edit.setText(self.filter_edit.text() + text)
+
+    def clear_filter(self) -> None:
+        self.filter_edit.clear()
+        self.filter_edit.setVisible(False)
+
+    def _apply_filter(self, *_):
+        needle = self.filter_edit.text().casefold()
+        first = None
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if not isinstance(item, EntryItem):
+                continue
+            hide = bool(needle) and (item.is_parent or needle not in item.entry.name.casefold())
+            item.setHidden(hide)
+            if hide:
+                item.setSelected(False)
+            elif first is None and not item.is_parent:
+                first = item
+        current = self.tree.currentItem()
+        if needle and first is not None and (current is None or current.isHidden()):
+            self.tree.setCurrentItem(first, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self._update_footer()
+
+    def set_show_hidden(self, show: bool) -> None:
+        """Show or hide dot files, keeping what is selected."""
+        if show == self.show_hidden:
+            return
+        self.show_hidden = show
+        if self.current_path:
+            selected, focus = self._current_names()
+            self._populate(self._all_entries, selected, focus)
 
     def set_active(self, active: bool) -> None:
         font = self.title_label.font()
@@ -357,6 +433,8 @@ class FilePanel(QWidget):
             if on_error is not None:
                 on_error()
             return
+        if path != self.current_path:
+            self.clear_filter()  # a filter belongs to the folder it was typed in
         self.current_path = path
         self.path_edit.setText(path)
         self._populate(entries, select)
@@ -407,10 +485,12 @@ class FilePanel(QWidget):
     def clear(self) -> None:
         self._request += 1  # drop any listing still in flight
         self.set_loading(False)
+        self.clear_filter()
         self.tree.clear()
         self.current_path = ""
         self.path_edit.clear()
         self._entries = []
+        self._all_entries = []
         self.footer.clear()
 
     def _on_path_entered(self) -> None:
@@ -446,6 +526,9 @@ class FilePanel(QWidget):
         return selected, focused.name if focused else None
 
     def _populate(self, entries: List[FileEntry], select: List[str], focus: Optional[str] = None) -> None:
+        self._all_entries = entries
+        if not self.show_hidden:
+            entries = [e for e in entries if not e.name.startswith(".")]
         self._entries = entries
         self.tree.setSortingEnabled(False)
         self.tree.clear()
@@ -481,7 +564,7 @@ class FilePanel(QWidget):
         if current is not None:
             self.tree.setCurrentItem(current, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
             self.tree.scrollToItem(current)
-        self._update_footer()
+        self._apply_filter()
 
     # -- comparison marks -------------------------------------------------------
 
@@ -513,21 +596,30 @@ class FilePanel(QWidget):
             item.setBackground(column, brush)
 
     def _update_footer(self) -> None:
+        if self.loading:
+            return
         selected = self.selected_entries()
         total_size = sum(e.size for e in self._entries if not e.is_dir)
         sel_size = sum(e.size for e in selected if not e.is_dir)
-        self.footer.setText(
-            f"{format_size(sel_size)} of {format_size(total_size)} in {len(selected)} of {len(self._entries)}"
-        )
+        text = f"{format_size(sel_size)} of {format_size(total_size)} in {len(selected)} of {len(self._entries)}"
+        if self.filter_edit.text():
+            shown = sum(1 for i in range(self.tree.topLevelItemCount())
+                        if not self.tree.topLevelItem(i).isHidden() and not getattr(self.tree.topLevelItem(i), "is_parent", False))
+            text += f"  (filter: {shown} shown)"
+        hidden = len(self._all_entries) - len(self._entries)
+        if hidden:
+            text += f"  ({hidden} hidden)"
+        self.footer.setText(text)
 
     # -- selection -------------------------------------------------------------
 
     def selected_entries(self) -> List[FileEntry]:
-        return [i.entry for i in self.tree.selectedItems() if isinstance(i, EntryItem) and not i.is_parent]
+        return [i.entry for i in self.tree.selectedItems()
+                if isinstance(i, EntryItem) and not i.is_parent and not i.isHidden()]
 
     def focused_entry(self) -> Optional[FileEntry]:
         item = self.tree.currentItem()
-        if isinstance(item, EntryItem) and not item.is_parent:
+        if isinstance(item, EntryItem) and not item.is_parent and not item.isHidden():
             return item.entry
         return None
 
@@ -540,7 +632,8 @@ class FilePanel(QWidget):
         return [entry] if entry else []
 
     def entry_names(self) -> set:
-        return {e.name for e in self._entries}
+        """Every name in the folder, including hidden and filtered-out ones."""
+        return {e.name for e in self._all_entries}
 
 
 class LocalPanel(FilePanel):
@@ -573,6 +666,16 @@ class RemotePanel(FilePanel):
         super().__init__("remote", "Remote:", parent)
         self.session = session
         self._workers: set = set()
+        # Bookmarked folders of the current site; the main window fills the menu when it opens.
+        self.bookmark_menu = QMenu(self)
+        self.bookmark_button = QToolButton()
+        self.bookmark_button.setIcon(QIcon.fromTheme("bookmarks", self.style().standardIcon(
+            QStyle.StandardPixmap.SP_DirLinkIcon)))
+        self.bookmark_button.setToolTip("Bookmarked folders of this site (Ctrl+B adds the current folder)")
+        self.bookmark_button.setAutoRaise(True)
+        self.bookmark_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.bookmark_button.setMenu(self.bookmark_menu)
+        self.layout().itemAt(0).layout().addWidget(self.bookmark_button)
 
     def is_available(self):
         return self.session.is_connected()
@@ -601,7 +704,7 @@ class RemotePanel(FilePanel):
                            lambda error: done(None, error))
 
     def after_listing(self, request):
-        pending = [dataclasses.replace(e) for e in self._entries if e.link_pending]
+        pending = [dataclasses.replace(e) for e in self._all_entries if e.link_pending]
         if not pending:
             return
 
@@ -609,7 +712,7 @@ class RemotePanel(FilePanel):
             if request != self._request:
                 return
             by_name = {e.name: e for e in changed}
-            entries = [by_name.get(e.name, e) for e in self._entries]
+            entries = [by_name.get(e.name, e) for e in self._all_entries]
             selected, focus = self._current_names()
             self._populate(entries, selected, focus)
 

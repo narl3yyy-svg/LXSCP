@@ -6,6 +6,7 @@ import argparse
 import os
 import posixpath
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,7 +27,9 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QSplitter,
+    QStackedWidget,
     QStyle,
+    QTabWidget,
     QToolBar,
 )
 
@@ -55,6 +58,7 @@ from lxscp.panels import FilePanel, LocalPanel, RemotePanel
 from lxscp.queue_panel import QueueSignals, TransferPanel
 from lxscp.sites import SiteStore
 from lxscp.sshconfig import lookup as ssh_lookup
+from lxscp.terminal import sftp_url, ssh_command, terminal_argv
 from lxscp import sync
 from lxscp.transfers import (
     CANCELLED,
@@ -93,46 +97,113 @@ def app_icon() -> QIcon:
     return QIcon.fromTheme("lxscp", icon)
 
 
-class MainWindow(QMainWindow):
-    def __init__(self, session: Optional[RemoteSession] = None, site_store: Optional[SiteStore] = None):
-        super().__init__()
-        self.session = session or RemoteSession()
-        self.site_store = site_store or SiteStore()
-        self.settings = QSettings("lxscp", "lxscp")
-        self.busy = False
-        self.last_login: Optional[dict] = None
+class SessionTab:
+    """One tab: a connection with its own panels, transfer queue and transfer channel.
 
+    Each tab has its own local panel too: sites carry their own local folder, and Compare /
+    Synchronize then always pair the two folders the user sees side by side.
+    """
+
+    def __init__(self, window: "MainWindow", session: RemoteSession, local_dir: str):
+        self.window = window
+        self.session = session
         self.local = LocalPanel()
-        self.remote = RemotePanel(self.session)
+        self.remote = RemotePanel(session)
         self.active_panel: FilePanel = self.local
-        for panel in (self.local, self.remote):
-            panel.activated.connect(lambda p=panel: self._set_active(p))
-            panel.file_opened.connect(lambda entry, p=panel: self._open_file(p, entry))
-            panel.tree.customContextMenuRequested.connect(lambda pos, p=panel: self._context_menu(p, pos))
-        self.remote.tree.files_dropped.connect(self._on_drop_remote)
-        self.local.tree.files_dropped.connect(self._on_drop_local)
-
-        # Transfers run in a background queue on their own SFTP channel; only connecting is modal.
-        self._closing = False
-        self.gui = GuiCaller(self)
-        self.queue_signals = QueueSignals(self)
-        self.queue = TransferQueue(on_change=self.queue_signals.changed.emit, on_error=self._ask_job_error,
-                                   on_finished=self.queue_signals.finished.emit)
-        self.queue_signals.changed.connect(self._on_job_changed)
-        self._transfer_session: Optional[RemoteSession] = None
-        self._transfer_lock = threading.Lock()
-        self._edit_jobs: Dict[str, TransferJob] = {}
-        self.transfer_panel = TransferPanel(self.queue)
-        self.transfer_dock = QDockWidget("Transfers", self)
-        self.transfer_dock.setObjectName("transfers_dock")
-        self.transfer_dock.setWidget(self.transfer_panel)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.transfer_dock)
-
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.local)
         self.splitter.addWidget(self.remote)
         self.splitter.setChildrenCollapsible(False)
-        self.setCentralWidget(self.splitter)
+        self.site = ""  # saved site name of the current connection
+
+        self.queue_signals = QueueSignals(window)
+        self.queue = TransferQueue(on_change=lambda job: self.queue_signals.changed.emit(self, job),
+                                   on_error=window._ask_job_error,
+                                   on_finished=self.queue_signals.finished.emit)
+        self.queue_signals.changed.connect(window._on_job_changed)
+        self.transfer_panel = TransferPanel(self.queue)
+        self.transfer_session: Optional[RemoteSession] = None
+        self.transfer_lock = threading.Lock()
+
+        # Keep remote folder up to date: {"local", "remote", "snapshot"} while active.
+        self.keep_up: Optional[dict] = None
+        self.keep_watcher = QFileSystemWatcher(window)
+        self.keep_timer = QTimer(window)
+        self.keep_timer.setSingleShot(True)
+        self.keep_timer.setInterval(1000)
+
+        for panel in (self.local, self.remote):
+            panel.set_show_hidden(window.show_hidden)
+            panel.activated.connect(lambda p=panel: window._set_active(p))
+            panel.file_opened.connect(lambda entry, p=panel: window._open_file(p, entry))
+            panel.tree.customContextMenuRequested.connect(lambda pos, p=panel: window._context_menu(p, pos))
+        self.remote.tree.files_dropped.connect(window._on_drop_remote)
+        self.local.tree.files_dropped.connect(window._on_drop_local)
+        self.keep_watcher.directoryChanged.connect(lambda _p: self.keep_up and self.keep_timer.start())
+        self.keep_watcher.fileChanged.connect(lambda _p: self.keep_up and self.keep_timer.start())
+        self.keep_timer.timeout.connect(lambda: window._upload_keep_up_changes(self))
+        self.remote.bookmark_menu.aboutToShow.connect(lambda: window._fill_bookmark_menu(self))
+        self.local.navigate(local_dir)
+
+    def transfer_channel(self) -> RemoteSession:
+        """The SFTP channel transfers use (a second one on the same connection). Called from the queue thread."""
+        with self.transfer_lock:
+            channel = self.transfer_session
+            if channel is None or channel.client is not self.session.client or not channel.is_connected():
+                if channel is not None:
+                    channel.disconnect()
+                channel = self.transfer_session = self.session.open_channel()
+            return channel
+
+    def close_transfer_channel(self) -> None:
+        with self.transfer_lock:
+            if self.transfer_session is not None:
+                self.transfer_session.disconnect()
+                self.transfer_session = None
+
+    def title(self) -> str:
+        if not self.session.is_connected():
+            return "New session"
+        prefix = "⟳ " if self.keep_up else ""
+        return f"{prefix}{self.session.username}@{self.session.host}"
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, session: Optional[RemoteSession] = None, site_store: Optional[SiteStore] = None):
+        super().__init__()
+        self.site_store = site_store or SiteStore()
+        self.settings = QSettings("lxscp", "lxscp")
+        self.busy = False
+        self.last_login: Optional[dict] = None
+        self.show_hidden = self.settings.value("show_hidden", True, type=bool)
+
+        # Transfers run in background queues (one per tab) on their own SFTP channel; only connecting is modal.
+        self._closing = False
+        self._ready = False
+        self.gui = GuiCaller(self)
+        self._edit_jobs: Dict[str, TransferJob] = {}
+        self.transfer_stack = QStackedWidget()
+        self.transfer_dock = QDockWidget("Transfers", self)
+        self.transfer_dock.setObjectName("transfers_dock")
+        self.transfer_dock.setWidget(self.transfer_stack)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.transfer_dock)
+
+        self.tab_widget = QTabWidget()
+        self.tab_widget.setDocumentMode(True)
+        self.tab_widget.setTabsClosable(True)
+        self.tab_widget.setMovable(True)
+        self.tab_widget.setTabBarAutoHide(True)  # looks like before until a second session is opened
+        self.tab_widget.tabCloseRequested.connect(lambda index: self.close_tab(index))
+        self.tab_widget.currentChanged.connect(self._on_tab_changed)
+        self.setCentralWidget(self.tab_widget)
+        self.tabs: List[SessionTab] = []
+
+        start_dir = self.settings.value("local_dir", "", type=str)
+        if not start_dir or not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+        self._session_factory = (lambda: RemoteSession(known_hosts_path=session.known_hosts_path,
+                                                       ssh_config_path=session.ssh_config_path)) if session else RemoteSession
+        self.add_tab(session or RemoteSession(), start_dir)
 
         self._create_actions()
         self._create_menus()
@@ -155,6 +226,7 @@ class MainWindow(QMainWindow):
         self.edit_mtimes: Dict[str, float] = {}
         # Remote (mtime, size) of each edited file when we last downloaded or uploaded it.
         self.edit_remote_state: Dict[str, Tuple[float, int]] = {}
+        self.edit_owner: Dict[str, SessionTab] = {}  # which tab's server an edited file belongs to
         self.edit_dirs: List[str] = []
         self.watcher = QFileSystemWatcher(self)
         self.watcher.fileChanged.connect(self._on_edited_file_changed)
@@ -163,17 +235,7 @@ class MainWindow(QMainWindow):
         self._edit_timer.setSingleShot(True)
         self._edit_timer.setInterval(700)
         self._edit_timer.timeout.connect(self._upload_edited_files)
-
-        # Compare / synchronize / keep up to date.
-        self._workers: set = set()
-        self._keep_up: Optional[dict] = None  # {"local", "remote", "snapshot"} while active
-        self.keep_watcher = QFileSystemWatcher(self)
-        self.keep_watcher.directoryChanged.connect(self._on_keep_up_change)
-        self.keep_watcher.fileChanged.connect(self._on_keep_up_change)
-        self._keep_timer = QTimer(self)
-        self._keep_timer.setSingleShot(True)
-        self._keep_timer.setInterval(1000)
-        self._keep_timer.timeout.connect(self._upload_keep_up_changes)
+        self._workers: set = set()  # background comparisons
 
         self.resize(1280, 760)
         geometry = self.settings.value("geometry")
@@ -185,12 +247,92 @@ class MainWindow(QMainWindow):
         else:
             self.resizeDocks([self.transfer_dock], [170], Qt.Orientation.Vertical)
         self.setWindowIcon(app_icon())
-
-        start_dir = self.settings.value("local_dir", "", type=str)
-        if not start_dir or not os.path.isdir(start_dir):
-            start_dir = os.path.expanduser("~")
-        self.local.navigate(start_dir)
+        self._ready = True
         self._set_active(self.local)
+        self._update_state()
+
+    # ------------------------------------------------------------------ tabs
+
+    @property
+    def tab(self) -> SessionTab:
+        """The current tab."""
+        return self.tabs[self.tab_widget.currentIndex()] if self.tab_widget.count() else self.tabs[0]
+
+    # The current tab's parts, under the names the rest of the window uses.
+    session = property(lambda self: self.tab.session)
+    local = property(lambda self: self.tab.local)
+    remote = property(lambda self: self.tab.remote)
+    queue = property(lambda self: self.tab.queue)
+    transfer_panel = property(lambda self: self.tab.transfer_panel)
+    _transfer_session = property(lambda self: self.tab.transfer_session)
+
+    @property
+    def active_panel(self) -> FilePanel:
+        return self.tab.active_panel
+
+    @active_panel.setter
+    def active_panel(self, panel: FilePanel) -> None:
+        self.tab.active_panel = panel
+
+    def _transfer_channel(self) -> RemoteSession:
+        return self.tab.transfer_channel()
+
+    def add_tab(self, session: Optional[RemoteSession] = None, local_dir: str = "") -> SessionTab:
+        """Open a new (not yet connected) tab and make it current."""
+        local_dir = local_dir or (self.local.current_path if self.tabs else "") or os.path.expanduser("~")
+        tab = SessionTab(self, session or self._session_factory(), local_dir)
+        self.tabs.append(tab)
+        self.transfer_stack.addWidget(tab.transfer_panel)
+        index = self.tab_widget.addTab(tab.splitter, tab.title())
+        self.tab_widget.setCurrentIndex(index)
+        return tab
+
+    def close_tab(self, index: Optional[int] = None, ask: bool = True) -> bool:
+        """Close a tab (disconnecting it). The last tab is only disconnected, never removed."""
+        index = self.tab_widget.currentIndex() if index is None else index
+        tab = self._tab_at(index)
+        active = tab.queue.active_jobs()
+        if ask and active and not self.confirm("Close tab",
+                                               f"{len(active)} transfer(s) are still queued or running in "
+                                               f"this tab.\n\nClose it and cancel them?"):
+            return False
+        self._shutdown_tab(tab)
+        if len(self.tabs) == 1:
+            tab.remote.clear()
+            self._update_state()
+            return True
+        self.tab_widget.removeTab(self.tab_widget.indexOf(tab.splitter))
+        self.transfer_stack.removeWidget(tab.transfer_panel)
+        self.tabs.remove(tab)
+        tab.splitter.deleteLater()
+        tab.transfer_panel.deleteLater()
+        self._on_tab_changed()
+        return True
+
+    def _tab_at(self, index: int) -> SessionTab:
+        widget = self.tab_widget.widget(index)
+        return next(t for t in self.tabs if t.splitter is widget)
+
+    def _tab_of(self, panel: FilePanel) -> SessionTab:
+        return next((t for t in self.tabs if panel in (t.local, t.remote)), self.tab)
+
+    def _shutdown_tab(self, tab: SessionTab, timeout: float = 0.0) -> None:
+        self._stop_keep_up(tab)
+        tab.queue.cancel_all()
+        tab.close_transfer_channel()
+        tab.session.disconnect()
+        if timeout:
+            tab.queue.close(timeout=timeout)
+            tab.remote.shutdown()
+
+    def _on_tab_changed(self, *_):
+        if not self._ready or not self.tabs or self.tab_widget.count() != len(self.tabs):
+            return  # still being built or torn down
+        # Keep self.tabs in the visual order (tabs can be dragged).
+        order = [self.tab_widget.widget(i) for i in range(self.tab_widget.count())]
+        self.tabs.sort(key=lambda t: order.index(t.splitter))
+        self.transfer_stack.setCurrentWidget(self.tab.transfer_panel)
+        self._set_active(self.tab.active_panel)
         self._update_state()
 
     # ------------------------------------------------------------------ UI setup
@@ -249,11 +391,28 @@ class MainWindow(QMainWindow):
         self.act_keep_up = self._action("&Keep Remote Folder Up to Date", self.toggle_keep_up_to_date, "Ctrl+U",
                                         None, None, "Upload local changes automatically while this is on (Ctrl+U)")
         self.act_keep_up.setCheckable(True)
+        self.act_new_tab = self._action("New &Tab", self.new_tab, "Ctrl+T", "tab-new", None,
+                                        "Open another session in a new tab (Ctrl+T)")
+        self.act_close_tab = self._action("&Close Tab", lambda: self.close_tab(), "Ctrl+W", "tab-close")
+        # Cmd+H hides the app on macOS, so use Finder's Cmd+Shift+. there.
+        self.act_show_hidden = self._action("Show &Hidden Files", self.toggle_hidden,
+                                            "Ctrl+Shift+." if sys.platform == "darwin" else "Ctrl+H")
+        self.act_show_hidden.setCheckable(True)
+        self.act_show_hidden.setChecked(self.show_hidden)
+        self.act_add_bookmark = self._action("&Bookmark This Folder", self.add_bookmark, "Ctrl+B", "bookmark-new",
+                                             None, "Remember the current remote folder for this site (Ctrl+B)")
+        self.act_copy_path = self._action("Copy &Path", self.copy_path, None, "edit-copy")
+        self.act_copy_url = self._action("Copy sftp:// &URL", self.copy_url, None, "edit-copy")
+        self.act_open_folder = self._action("Open Containing &Folder", self.open_containing_folder, None, "folder-open")
+        self.act_terminal = self._action("Open SSH &Terminal Here", self.open_terminal, "Ctrl+P", "utilities-terminal",
+                                         None, "Open a terminal with an SSH session in this remote folder (Ctrl+P)")
 
     def _create_menus(self):
         bar = self.menuBar()
         m = bar.addMenu("&Session")
-        m.addActions([self.act_login, self.act_disconnect])
+        m.addActions([self.act_login, self.act_new_tab, self.act_disconnect, self.act_close_tab])
+        m.addSeparator()
+        m.addAction(self.act_terminal)
         m.addSeparator()
         m.addAction(self.act_quit)
         m = bar.addMenu("&Files")
@@ -264,8 +423,11 @@ class MainWindow(QMainWindow):
         m.addActions([self.act_compare, self.act_compare_recursive])
         m.addSeparator()
         m.addActions([self.act_sync, self.act_keep_up])
+        m.addSeparator()
+        m.addAction(self.act_add_bookmark)
         m = bar.addMenu("&View")
         m.addAction(self.act_refresh)
+        m.addAction(self.act_show_hidden)
         m.addAction(self.transfer_dock.toggleViewAction())
         m = bar.addMenu("&Help")
         m.addAction(self.act_about)
@@ -296,20 +458,41 @@ class MainWindow(QMainWindow):
             menu.addAction(self.act_delete_permanently)
         menu.addActions([self.act_mkdir, self.act_props])
         menu.addSeparator()
+        menu.addAction(self.act_copy_path)
+        if panel is self.local:
+            menu.addAction(self.act_open_folder)
+        else:
+            menu.addActions([self.act_copy_url, self.act_terminal, self.act_add_bookmark])
+        menu.addSeparator()
         menu.addAction(self.act_refresh)
         menu.exec(panel.tree.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------------ state
 
     def _set_active(self, panel: FilePanel):
-        self.active_panel = panel
-        self.local.set_active(panel is self.local)
-        self.remote.set_active(panel is self.remote)
+        tab = self._tab_of(panel)
+        tab.active_panel = panel
+        tab.local.set_active(panel is tab.local)
+        tab.remote.set_active(panel is tab.remote)
 
     def _update_state(self):
+        if not self._ready:
+            return
+        for index in range(self.tab_widget.count()):
+            tab = self._tab_at(index)
+            self.tab_widget.setTabText(index, tab.title())
+            self.tab_widget.setTabToolTip(index, tab.keep_up and f"Keeping {tab.keep_up['remote']} up to date" or "")
+        keep_up = self.tab.keep_up
+        self.act_keep_up.setChecked(bool(keep_up))
+        self.keep_up_label.setVisible(bool(keep_up))
+        if keep_up:
+            self.keep_up_label.setText(f"⟳ Keeping {keep_up['remote']} up to date")
+            self.keep_up_label.setToolTip(f"Local changes in {keep_up['local']} are uploaded to {keep_up['remote']}. "
+                                          f"Commands > Keep Remote Folder Up to Date turns it off.")
         connected = self.session.is_connected()
         for action in (self.act_disconnect, self.act_upload, self.act_download, self.act_copy,
-                       self.act_compare, self.act_sync, self.act_keep_up):
+                       self.act_compare, self.act_sync, self.act_keep_up, self.act_copy_url, self.act_terminal,
+                       self.act_add_bookmark):
             action.setEnabled(connected)
         self.remote.setEnabled(connected)
         if connected:
@@ -402,7 +585,25 @@ class MainWindow(QMainWindow):
         dialog = LoginDialog(self.site_store, self, initial=initial)
         if dialog.exec():
             self.last_login = dialog.params()
-            self.connect_to(self.last_login)
+            self.open_session(self.last_login)
+
+    def open_session(self, params: dict) -> bool:
+        """Connect in the current tab, or in a new tab if this one is already connected."""
+        new_tab = None
+        if self.session.is_connected():
+            new_tab = self.add_tab()
+        ok = self.connect_to(params)
+        if not ok and new_tab is not None and new_tab in self.tabs and len(self.tabs) > 1:
+            self.close_tab(self.tab_widget.indexOf(new_tab.splitter), ask=False)
+        return ok
+
+    def new_tab(self) -> None:
+        """Ctrl+T: an empty tab, then the login dialog."""
+        if self.busy:
+            return
+        self.add_tab()
+        self._update_state()
+        self.show_login()
 
     def connect_to(self, params: dict) -> bool:
         if self.busy:
@@ -476,6 +677,7 @@ class MainWindow(QMainWindow):
                 return False
             break
 
+        self.tab.site = params.get("site") or ""
         self._update_state()
         if params.get("site") and (params.get("password") != original.get("password")
                                    or params.get("passphrase") != original.get("passphrase")):
@@ -501,36 +703,22 @@ class MainWindow(QMainWindow):
         )
 
     def disconnect_session(self) -> bool:
-        """Disconnect, after asking if transfers are still queued (they are cancelled). Returns True if disconnected."""
+        """Disconnect the current tab, after asking if transfers are still queued (they are cancelled)."""
         if self.busy:
             return False
-        active = self.queue.active_jobs()
+        tab = self.tab
+        active = tab.queue.active_jobs()
         if active and not self.confirm("Disconnect",
                                        f"{len(active)} transfer(s) are still queued or running.\n\n"
                                        f"Disconnect and cancel them?"):
             return False
-        self.queue.cancel_all()
-        self._stop_keep_up()
-        with self._transfer_lock:
-            if self._transfer_session is not None:
-                self._transfer_session.disconnect()
-                self._transfer_session = None
-        self.session.disconnect()
-        self.remote.clear()
+        self._shutdown_tab(tab)
+        tab.site = ""
+        tab.remote.clear()
         self._update_state()
         return True
 
     # ------------------------------------------------------------------ transfer queue
-
-    def _transfer_channel(self) -> RemoteSession:
-        """The SFTP channel transfers use (a second one on the same connection). Called from the queue thread."""
-        with self._transfer_lock:
-            channel = self._transfer_session
-            if channel is None or channel.client is not self.session.client or not channel.is_connected():
-                if channel is not None:
-                    channel.disconnect()
-                channel = self._transfer_session = self.session.open_channel()
-            return channel
 
     def _ask_job_error(self, job: TransferJob, path: str, error: BaseException) -> str:
         """Per-file error in a queued transfer: ask on the GUI thread (Retry/Skip/Skip all/Abort)."""
@@ -538,19 +726,26 @@ class MainWindow(QMainWindow):
         return self.gui.call(lambda: self.ask_transfer_error(title, path, error_text(error)))
 
     def _enqueue(self, kind: str, sources: List[str], destination: str, run, front: bool = False,
-                 after: Optional[Callable[[TransferJob], None]] = None, label: str = "") -> TransferJob:
-        """Queue a transfer. ``after`` runs on the GUI thread once it has finished (in any way)."""
+                 after: Optional[Callable[[TransferJob], None]] = None, label: str = "",
+                 tab: Optional[SessionTab] = None) -> TransferJob:
+        """Queue a transfer in ``tab`` (the current one by default).
+
+        ``run(job, ctx)`` gets the tab's transfer channel through closures; ``after`` runs on
+        the GUI thread once the job has finished (in any way).
+        """
+        tab = tab or self.tab
+
         def finished(job: TransferJob) -> None:
-            if self._closing:
+            if self._closing or tab not in self.tabs:
                 return
-            self._report_job(job)
+            self._report_job(job, tab)
             if after is not None:
                 after(job)
 
         job = TransferJob(kind, list(sources), destination, run, on_finished=finished, label=label)
-        return self.queue.add(job, front=front)
+        return tab.queue.add(job, front=front)
 
-    def _report_job(self, job: TransferJob) -> None:
+    def _report_job(self, job: TransferJob, tab: SessionTab) -> None:
         title = _TITLES.get(job.kind, "Transfer")
         what = self._describe(job.sources)
         if job.status == CANCELLED:
@@ -567,15 +762,18 @@ class MainWindow(QMainWindow):
             left = f", {len(job.result.left_alone)} left as they were" if job.result.left_alone else ""
             self.statusBar().showMessage(
                 f"{title} {what} to {job.destination}: {job.result.copied} file(s) copied{left}", 5000)
-        self.local.refresh()
-        if self.session.is_connected():
-            self.remote.refresh()
+        tab.local.refresh()
+        if tab.session.is_connected():
+            tab.remote.refresh()
 
-    def _on_job_changed(self, job: TransferJob) -> None:
-        if self._closing:
+    def _on_job_changed(self, tab: SessionTab, job: TransferJob) -> None:
+        if self._closing or tab not in self.tabs:
             return
-        self.transfer_panel.update_job(job)
-        done, total, count = self.queue.overall_progress()
+        tab.transfer_panel.update_job(job)
+        done = total = count = 0
+        for t in self.tabs:  # the status bar shows all tabs together
+            d, tt, c = t.queue.overall_progress()
+            done, total, count = done + d, total + tt, count + c
         if count:
             self.transfer_progress.setVisible(True)
             self.transfer_progress.setValue(int(done * 1000 / total) if total else 0)
@@ -588,12 +786,13 @@ class MainWindow(QMainWindow):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             QCoreApplication.processEvents()
-            if self.queue.is_idle():
+            if all(t.queue.is_idle() for t in self.tabs):
                 for _ in range(5):  # deliver the queued "finished" notifications
                     QCoreApplication.processEvents()
                     time.sleep(0.005)
-                if self.queue.is_idle():
-                    self.remote.wait_idle()
+                if all(t.queue.is_idle() for t in self.tabs):
+                    for t in self.tabs:
+                        t.remote.wait_idle()
                     return True
             time.sleep(0.005)
         return False
@@ -639,8 +838,10 @@ class MainWindow(QMainWindow):
                 return False
             remote_dir = self.remote.resolve(remote_dir.strip())
 
+        tab = self.tab
+
         def run(job: TransferJob, ctx: JobContext):
-            channel = self._transfer_channel()
+            channel = tab.transfer_channel()
             try:
                 channel.stat(remote_dir)
             except Exception as exc:  # noqa: BLE001
@@ -665,13 +866,105 @@ class MainWindow(QMainWindow):
             self.show_error("Download failed", f"Local directory '{local_dir}' does not exist.")
             return False
 
+        tab = self.tab
+
         def run(job: TransferJob, ctx: JobContext):
-            return self._transfer_channel().download(paths, local_dir, ctx.progress, ctx.cancel_event,
+            return tab.transfer_channel().download(paths, local_dir, ctx.progress, ctx.cancel_event,
                                                       on_error=ctx.error_callback,
                                                       on_conflict=self._conflict_handler(False))
 
         self._enqueue(DOWNLOAD, paths, local_dir, run)
         return True
+
+    # ------------------------------------------------------------------ conveniences
+
+    def toggle_hidden(self, checked: bool) -> None:
+        """Ctrl+H: show or hide dot files in every panel (remembered)."""
+        self.show_hidden = checked
+        self.settings.setValue("show_hidden", checked)
+        for tab in self.tabs:
+            tab.local.set_show_hidden(checked)
+            tab.remote.set_show_hidden(checked)
+
+    def _bookmark_site(self, tab: SessionTab):
+        return self.site_store.find(tab.site) if tab.site else None
+
+    def add_bookmark(self) -> None:
+        tab = self.tab
+        if not self._ensure_connected() or not tab.remote.current_path:
+            return
+        site = self._bookmark_site(tab)
+        if site is None:
+            self.show_error("Bookmarks", "Bookmarks are saved with a site. Save this session as a site in the "
+                                         "login dialog first, then connect with it.")
+            return
+        self.site_store.set_bookmarks(site.name, site.bookmarks + [tab.remote.current_path])
+        self.statusBar().showMessage(f"Bookmarked {tab.remote.current_path} for {site.name}", 5000)
+
+    def remove_bookmark(self, path: str) -> None:
+        site = self._bookmark_site(self.tab)
+        if site is not None:
+            self.site_store.set_bookmarks(site.name, [b for b in site.bookmarks if b != path])
+
+    def _fill_bookmark_menu(self, tab: SessionTab) -> None:
+        menu = tab.remote.bookmark_menu
+        menu.clear()
+        site = self._bookmark_site(tab)
+        if site is None:
+            note = menu.addAction("Save this session as a site to use bookmarks")
+            note.setEnabled(False)
+            return
+        for path in site.bookmarks:
+            menu.addAction(path, lambda p=path: tab.remote.navigate(p))
+        if not site.bookmarks:
+            empty = menu.addAction("No bookmarks yet")
+            empty.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction(self.act_add_bookmark)
+        current = tab.remote.current_path
+        if current in site.bookmarks:
+            menu.addAction(f"Remove {current}", lambda: self.remove_bookmark(current))
+
+    def _paths_for_copy(self, panel: FilePanel) -> List[str]:
+        entries = panel.target_entries()
+        return [e.path for e in entries] if entries else ([panel.current_path] if panel.current_path else [])
+
+    def copy_path(self) -> None:
+        paths = self._paths_for_copy(self.active_panel)
+        if paths:
+            QApplication.clipboard().setText("\n".join(paths))
+            self.statusBar().showMessage("Copied " + ("the path" if len(paths) == 1 else f"{len(paths)} paths"), 3000)
+
+    def copy_url(self) -> None:
+        if self.active_panel is not self.remote or not self.session.is_connected():
+            return
+        s = self.session
+        urls = [sftp_url(s.username, s.hostname or s.host, s.port, p) for p in self._paths_for_copy(self.remote)]
+        if urls:
+            QApplication.clipboard().setText("\n".join(urls))
+            self.statusBar().showMessage("Copied the sftp:// URL", 3000)
+
+    def open_containing_folder(self) -> None:
+        if self.active_panel is self.local and self.local.current_path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.local.current_path))
+
+    def open_terminal(self) -> None:
+        """Start the user's terminal with ``ssh`` into the current (or focused) remote folder."""
+        if not self._ensure_connected():
+            return
+        entry = self.remote.focused_entry() if self.active_panel is self.remote else None
+        path = entry.path if entry is not None and entry.is_dir else (self.remote.current_path or self.session.home)
+        s = self.session
+        command = ssh_command(s.username, s.host, s.port, path, s.jump_hosts)
+        try:
+            self.launch(terminal_argv(command))
+        except (OSError, ValueError) as exc:
+            self.show_error("Open SSH terminal", f"Could not start a terminal:\n{exc}")
+
+    def launch(self, argv: List[str]) -> None:
+        """Start a program in the background (replaced in tests)."""
+        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # ------------------------------------------------------------------ compare and synchronize
 
@@ -699,21 +992,24 @@ class MainWindow(QMainWindow):
         """Mark what differs between the two panels' folders (in the background)."""
         if not self._ensure_connected() or not self.remote.current_path:
             return
-        local_dir, remote_dir = self.local.current_path, self.remote.current_path
+        tab = self.tab
+        local_dir, remote_dir = tab.local.current_path, tab.remote.current_path
         recursive = self.act_compare_recursive.isChecked()
         self.statusBar().showMessage("Comparing folders…")
 
         def compare():
             return sync.compare_trees(sync.walk_local(local_dir, recursive),
-                                      sync.walk_remote(self.session, remote_dir, recursive))
+                                      sync.walk_remote(tab.session, remote_dir, recursive))
 
         def done(differences, error):
             if error is not None:
                 self.show_error("Compare directories", f"Could not compare the folders:\n{error_text(error)}")
                 return
+            if tab not in self.tabs:
+                return
             marks = sync.top_level_marks(differences)
-            self.local.set_marks(local_dir, marks)
-            self.remote.set_marks(remote_dir, marks)
+            tab.local.set_marks(local_dir, marks)
+            tab.remote.set_marks(remote_dir, marks)
             count = sum(1 for d in differences if d.kind not in (sync.SAME, sync.DIFFERS_INSIDE))
             self.statusBar().showMessage(
                 "The folders are the same" if not count else f"{count} difference(s) found", 8000)
@@ -721,17 +1017,19 @@ class MainWindow(QMainWindow):
         self._in_background(compare, done)
 
     def plan_synchronization(self, local_dir: str, remote_dir: str, direction: str, recursive: bool,
-                             delete_extra: bool) -> List[sync.SyncAction]:
+                             delete_extra: bool, session: Optional[RemoteSession] = None) -> List[sync.SyncAction]:
         """Work out what a synchronization would do (blocking: call it off the GUI thread)."""
         differences = sync.compare_trees(sync.walk_local(local_dir, recursive),
-                                         sync.walk_remote(self.session, remote_dir, recursive))
+                                         sync.walk_remote(session or self.session, remote_dir, recursive))
         return sync.plan_sync(differences, local_dir, remote_dir, direction, delete_extra)
 
     def ask_sync(self, local_dir: str, remote_dir: str) -> Optional[List[sync.SyncAction]]:
         """Show the Synchronize dialog; returns the actions to run, or None."""
+        session = self.session
+
         def planner(direction, recursive, delete_extra, done):
-            self._in_background(
-                lambda: self.plan_synchronization(local_dir, remote_dir, direction, recursive, delete_extra), done)
+            self._in_background(lambda: self.plan_synchronization(
+                local_dir, remote_dir, direction, recursive, delete_extra, session), done)
 
         dialog = SyncDialog(local_dir, remote_dir, planner, self)
         return dialog.planned() if dialog.exec() else None
@@ -755,21 +1053,22 @@ class MainWindow(QMainWindow):
                                                     if remote else "Local items go to the trash. ") +
                                 "Continue?"):
                 return False
+        tab = self.tab
         for folder, sources in sync.group_by_folder(actions, sync.UPLOAD).items():
             def run(job, ctx, folder=folder, sources=sources):
-                channel = self._transfer_channel()
+                channel = tab.transfer_channel()
                 _ensure_remote_dirs(channel, folder)
                 return channel.upload(sources, folder, ctx.progress, ctx.cancel_event, on_error=ctx.error_callback)
             self._enqueue(UPLOAD, sources, folder, run)
         for folder, sources in sync.group_by_folder(actions, sync.DOWNLOAD).items():
             def run(job, ctx, folder=folder, sources=sources):
                 os.makedirs(folder, exist_ok=True)
-                return self._transfer_channel().download(sources, folder, ctx.progress, ctx.cancel_event,
-                                                         on_error=ctx.error_callback)
+                return tab.transfer_channel().download(sources, folder, ctx.progress, ctx.cancel_event,
+                                                       on_error=ctx.error_callback)
             self._enqueue(DOWNLOAD, sources, folder, run)
         for folder, paths in sync.group_by_folder(actions, sync.DELETE_REMOTE).items():
             self._enqueue(DELETE, paths, folder,
-                          lambda job, ctx, paths=paths: self._transfer_channel().delete(paths, ctx.cancel_event))
+                          lambda job, ctx, paths=paths: tab.transfer_channel().delete(paths, ctx.cancel_event))
         for folder, paths in sync.group_by_folder(actions, sync.DELETE_LOCAL).items():
             self._enqueue(DELETE, paths, folder, lambda job, ctx, paths=paths: _trash_all(paths),
                           label=f"{len(paths)} local item(s) in {folder} (to the trash)")
@@ -778,53 +1077,46 @@ class MainWindow(QMainWindow):
     # -- keep remote folder up to date
 
     def toggle_keep_up_to_date(self, checked: bool) -> None:
+        tab = self.tab
         if not checked:
-            self._stop_keep_up()
+            self._stop_keep_up(tab)
             return
-        local_dir, remote_dir = self.local.current_path, self.remote.current_path
+        local_dir, remote_dir = tab.local.current_path, tab.remote.current_path
         if not self._ensure_connected() or not remote_dir or not self.confirm(
                 "Keep remote folder up to date",
                 f"While this is on, files you change or add in\n{local_dir}\nare uploaded to\n{remote_dir}\n"
                 f"automatically. Deleting files locally does not delete them on the server.\n\nTurn it on?"):
             self.act_keep_up.setChecked(False)
             return
-        self._keep_up = {"local": local_dir, "remote": remote_dir, "snapshot": sync.snapshot_local(local_dir)}
-        self._watch_keep_up_tree()
-        self.act_keep_up.setChecked(True)
-        self.keep_up_label.setText(f"⟳ Keeping {remote_dir} up to date")
-        self.keep_up_label.setToolTip(f"Local changes in {local_dir} are uploaded to {remote_dir}. "
-                                      f"Commands > Keep Remote Folder Up to Date turns it off.")
-        self.keep_up_label.setVisible(True)
+        tab.keep_up = {"local": local_dir, "remote": remote_dir, "snapshot": sync.snapshot_local(local_dir)}
+        self._watch_keep_up_tree(tab)
+        self._update_state()
 
-    def _watch_keep_up_tree(self, limit: int = 20000) -> None:
-        state = self._keep_up
+    def _watch_keep_up_tree(self, tab: SessionTab, limit: int = 20000) -> None:
+        state = tab.keep_up
         paths = [state["local"]] + [os.path.join(state["local"], *rel.split("/")) for rel in state["snapshot"]]
-        watched = set(self.keep_watcher.files()) | set(self.keep_watcher.directories())
+        watched = set(tab.keep_watcher.files()) | set(tab.keep_watcher.directories())
         new = [p for p in paths[:limit] if p not in watched]
         if new:
-            self.keep_watcher.addPaths(new)
+            tab.keep_watcher.addPaths(new)
 
-    def _stop_keep_up(self) -> None:
-        self._keep_up = None
-        self._keep_timer.stop()
-        watched = self.keep_watcher.files() + self.keep_watcher.directories()
+    def _stop_keep_up(self, tab: Optional[SessionTab] = None) -> None:
+        tab = tab or self.tab
+        tab.keep_up = None
+        tab.keep_timer.stop()
+        watched = tab.keep_watcher.files() + tab.keep_watcher.directories()
         if watched:
-            self.keep_watcher.removePaths(watched)
-        self.act_keep_up.setChecked(False)
-        self.keep_up_label.setVisible(False)
+            tab.keep_watcher.removePaths(watched)
+        self._update_state()
 
-    def _on_keep_up_change(self, _path: str) -> None:
-        if self._keep_up is not None:
-            self._keep_timer.start()  # debounce: wait until saving has settled
-
-    def _upload_keep_up_changes(self) -> None:
-        state = self._keep_up
-        if state is None or not self.session.is_connected():
+    def _upload_keep_up_changes(self, tab: SessionTab) -> None:
+        state = tab.keep_up
+        if state is None or tab not in self.tabs or not tab.session.is_connected():
             return
         after = sync.snapshot_local(state["local"])
         changed = sync.changed_since(state["snapshot"], after)
         state["snapshot"] = after
-        self._watch_keep_up_tree()
+        self._watch_keep_up_tree(tab)
         groups: Dict[str, List[str]] = {}
         for rel in changed:
             parent = posixpath.dirname(rel)
@@ -832,10 +1124,10 @@ class MainWindow(QMainWindow):
             groups.setdefault(remote_folder, []).append(os.path.join(state["local"], *rel.split("/")))
         for folder, sources in groups.items():
             def run(job, ctx, folder=folder, sources=sources):
-                channel = self._transfer_channel()
+                channel = tab.transfer_channel()
                 _ensure_remote_dirs(channel, folder)
                 return channel.upload(sources, folder, ctx.progress, ctx.cancel_event, on_error=ctx.error_callback)
-            self._enqueue(UPLOAD, sources, folder, run)
+            self._enqueue(UPLOAD, sources, folder, run, tab=tab)
 
     # ------------------------------------------------------------------ file commands
 
@@ -916,8 +1208,9 @@ class MainWindow(QMainWindow):
                                 f"This cannot be undone: the server has no trash. "
                                 f"Folders are deleted with all their contents."):
                 return
+            tab = self.tab
             self._enqueue(DELETE, paths, self.remote.current_path,
-                          lambda job, ctx: self._transfer_channel().delete(paths, ctx.cancel_event))
+                          lambda job, ctx: tab.transfer_channel().delete(paths, ctx.cancel_event))
             return
         if permanent:
             if not self.confirm("Confirm delete", f"Permanently delete {what} from the local side?\n"
@@ -987,9 +1280,10 @@ class MainWindow(QMainWindow):
             return
         tmp_dir = tempfile.mkdtemp(prefix="lxscp-edit-")
         self.edit_dirs.append(tmp_dir)
+        tab = self.tab
 
         def run(job, ctx):
-            channel = self._transfer_channel()
+            channel = tab.transfer_channel()
             channel.download([entry.path], tmp_dir, ctx.progress, ctx.cancel_event)
             return channel.stat(entry.path)
 
@@ -998,6 +1292,7 @@ class MainWindow(QMainWindow):
                 return
             local_path = os.path.join(tmp_dir, entry.name)
             self.edited[local_path] = entry.path
+            self.edit_owner[local_path] = tab
             self.edit_mtimes[local_path] = os.path.getmtime(local_path)
             self.edit_remote_state[local_path] = (job.result.mtime, job.result.size)
             self.watcher.addPath(local_path)
@@ -1007,7 +1302,7 @@ class MainWindow(QMainWindow):
 
         # Opening a file is something the user waits for: put it before other transfers.
         self._enqueue(DOWNLOAD, [entry.path], tmp_dir, run, front=True, after=opened,
-                      label=f"{entry.name} (opening for editing)")
+                      label=f"{entry.name} (opening for editing)", tab=tab)
 
     def _on_edited_file_changed(self, path: str):
         self._pending_uploads.add(path)
@@ -1036,18 +1331,19 @@ class MainWindow(QMainWindow):
             mtime = os.path.getmtime(local_path)
             if mtime == self.edit_mtimes.get(local_path):
                 continue
-            if not self.session.is_connected():
+            tab = self.edit_owner.get(local_path)
+            if tab is None or tab not in self.tabs or not tab.session.is_connected():
                 self.statusBar().showMessage(f"Not connected - cannot upload {os.path.basename(local_path)}", 8000)
                 continue
-            self._save_edited_file(local_path, remote_path, mtime)
+            self._save_edited_file(tab, local_path, remote_path, mtime)
 
-    def _save_edited_file(self, local_path: str, remote_path: str, mtime: float) -> None:
+    def _save_edited_file(self, tab: SessionTab, local_path: str, remote_path: str, mtime: float) -> None:
         """Queue (at the front) the upload of an edited file, checking nobody changed the remote copy meanwhile."""
         target_dir = remote_parent(remote_path)
         known = self.edit_remote_state.get(local_path)
 
         def run(job, ctx):
-            channel = self._transfer_channel()
+            channel = tab.transfer_channel()
             try:
                 current = channel.stat(remote_path)
             except FileNotFoundError:
@@ -1083,7 +1379,7 @@ class MainWindow(QMainWindow):
 
         self._edit_jobs[local_path] = self._enqueue(
             UPLOAD, [local_path], target_dir, run, front=True, after=saved,
-            label=f"{posixpath.basename(remote_path)} (saving edited file)")
+            label=f"{posixpath.basename(remote_path)} (saving edited file)", tab=tab)
 
     # ------------------------------------------------------------------ shutdown
 
@@ -1091,24 +1387,19 @@ class MainWindow(QMainWindow):
         if self.busy:
             event.ignore()
             return
-        active = self.queue.active_jobs()
+        active = [job for tab in self.tabs for job in tab.queue.active_jobs()]
         if active and not self.confirm("Transfers in progress",
                                        f"{len(active)} transfer(s) are still queued or running.\n\n"
                                        f"Quit anyway? They will be cancelled."):
             event.ignore()
             return
         self._closing = True
-        self._stop_keep_up()
-        self.queue.cancel_all()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("window_state", self.saveState())
         if self.local.current_path:
             self.settings.setValue("local_dir", self.local.current_path)
-        if self._transfer_session is not None:
-            self._transfer_session.disconnect()
-        self.session.disconnect()
-        self.queue.close(timeout=5.0)
-        self.remote.shutdown()
+        for tab in self.tabs:
+            self._shutdown_tab(tab, timeout=5.0)
         for worker in list(self._workers):
             worker.wait(3000)
         for path in self.edit_dirs:

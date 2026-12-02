@@ -39,13 +39,16 @@ COLUMNS = ["Direction", "Source → Destination", "Progress", "Speed", "Status"]
 class QueueSignals(QObject):
     """Carries queue events from the worker thread to the GUI thread."""
 
-    changed = pyqtSignal(object)  # TransferJob
+    changed = pyqtSignal(object, object)  # owner (e.g. the session tab), TransferJob
     finished = pyqtSignal(object)  # TransferJob whose on_finished should run on the GUI thread
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.finished.connect(lambda job: job.on_finished(job) if job.on_finished else None,
-                              Qt.ConnectionType.QueuedConnection)
+        self.finished.connect(self._run_finished, Qt.ConnectionType.QueuedConnection)
+
+    def _run_finished(self, job) -> None:
+        if job.on_finished is not None:
+            job.on_finished(job)
 
 
 def describe(job: TransferJob) -> str:

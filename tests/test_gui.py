@@ -4,6 +4,7 @@ import time
 import pytest
 from PyQt6.QtCore import QItemSelectionModel, QMimeData, Qt, QUrl
 from PyQt6.QtGui import QKeySequence
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from lxscp import __version__
@@ -913,3 +914,168 @@ def test_keep_remote_up_to_date(window, sftp_server, local_root, remote_root):
     assert not window.act_keep_up.isChecked() and not window.keep_up_label.isVisible()
     window.disconnect_session()
     assert not window.act_keep_up.isEnabled()
+
+
+# -- Phase 6: conveniences and tabs ----------------------------------------------------------
+
+
+def test_type_to_filter(window, local_root):
+    for name in ("alpha.txt", "beta.txt", "alphabet.md"):
+        (local_root / name).write_text(name)
+    window.local.refresh()
+    window.local.tree.setFocus()
+    QTest.keyClicks(window.local.tree, "alp")
+    assert window.local.filter_edit.isVisible() and window.local.filter_edit.text() == "alp"
+    visible = [window.local.tree.topLevelItem(i).text(0) for i in range(window.local.tree.topLevelItemCount())
+               if not window.local.tree.topLevelItem(i).isHidden()]
+    assert visible == ["alpha.txt", "alphabet.md"]
+    assert "filter: 2 shown" in window.local.footer.text()
+    window.local.tree.selectAll()
+    assert sorted(e.name for e in window.local.selected_entries()) == ["alpha.txt", "alphabet.md"]
+    QTest.keyClick(window.local.filter_edit, Qt.Key.Key_Escape)
+    assert not window.local.filter_edit.isVisible()
+    assert all(not window.local.tree.topLevelItem(i).isHidden() for i in range(window.local.tree.topLevelItemCount()))
+
+
+def test_show_hidden_toggle(window, sftp_server, local_root, remote_root):
+    (local_root / ".secret").write_text("x")
+    (local_root / "plain.txt").write_text("x")
+    (remote_root / ".env").write_text("x")
+    (remote_root / "index.html").write_text("x")
+    window.local.refresh()
+    assert connect(window, sftp_server)
+    assert ".secret" in names(window.local) and ".env" in names(window.remote)
+    window.act_show_hidden.trigger()
+    assert not window.act_show_hidden.isChecked()
+    assert ".secret" not in names(window.local) and ".env" not in names(window.remote)
+    assert "(1 hidden)" in window.local.footer.text()
+    assert ".secret" in window.local.entry_names()  # still known, e.g. for rename clashes
+    assert window.settings.value("show_hidden", type=bool) is False
+    window.act_show_hidden.trigger()
+    assert ".secret" in names(window.local)
+
+
+def test_bookmarks_per_site(window, sftp_server, remote_root):
+    from lxscp.sites import Site
+
+    (remote_root / "www" / "html").mkdir(parents=True)
+    window.site_store.upsert(Site("srv", "127.0.0.1", sftp_server.port, USERNAME, save_password=True),
+                             password=PASSWORD)
+    window.answers = [True]
+    assert window.connect_to({"host": "127.0.0.1", "port": sftp_server.port, "username": USERNAME,
+                              "password": PASSWORD, "site": "srv", "remote_dir": "/www/html"})
+    settle(window.remote)
+    window.add_bookmark()
+    assert window.site_store.find("srv").bookmarks == ["/www/html"]
+    window.remote.navigate("/")
+    settle(window.remote)
+    window._fill_bookmark_menu(window.tab)
+    entries = [a for a in window.remote.bookmark_menu.actions() if a.text() == "/www/html"]
+    entries[0].trigger()
+    settle(window.remote)
+    assert window.remote.current_path == "/www/html"
+
+
+def test_bookmarks_need_a_saved_site(window, sftp_server):
+    assert connect(window, sftp_server)
+    window.add_bookmark()
+    assert window.errors[-1][0] == "Bookmarks"
+    window._fill_bookmark_menu(window.tab)
+    assert "Save this session as a site" in window.remote.bookmark_menu.actions()[0].text()
+
+
+def test_copy_path_and_url(window, sftp_server, local_root, remote_root):
+    (local_root / "a.txt").write_text("a")
+    (remote_root / "my file.txt").write_text("x")
+    window.local.refresh()
+    select(window.local, "a.txt")
+    window._set_active(window.local)
+    window.copy_path()
+    assert QApplication.clipboard().text() == str(local_root / "a.txt")
+    assert connect(window, sftp_server)
+    select(window.remote, "my file.txt")
+    window._set_active(window.remote)
+    window.copy_url()
+    assert QApplication.clipboard().text() == f"sftp://{USERNAME}@127.0.0.1:{sftp_server.port}/my%20file.txt"
+
+
+def test_open_containing_folder(window, local_root, monkeypatch):
+    from lxscp import app as app_module
+
+    opened = []
+    monkeypatch.setattr(app_module.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()))
+    window._set_active(window.local)
+    window.open_containing_folder()
+    assert opened == [str(local_root)]
+
+
+def test_open_ssh_terminal_here(window, sftp_server, remote_root, monkeypatch):
+    launched = []
+    monkeypatch.setattr(window, "launch", launched.append)
+    monkeypatch.setenv("TERMINAL", "xterm")
+    monkeypatch.setattr("lxscp.terminal.shutil.which", lambda name: "/usr/bin/" + name)
+    (remote_root / "my dir").mkdir()
+    assert connect(window, sftp_server)
+    select(window.remote, "my dir")
+    window._set_active(window.remote)
+    window.open_terminal()
+    argv = launched[0]
+    assert argv[:2] == ["xterm", "-e"] and argv[2:5] == ["ssh", "-t", "-p"]
+    assert argv[-2] == f"{USERNAME}@127.0.0.1" and argv[-1] == "cd '/my dir' && exec $SHELL -l"
+
+
+def test_tabs_have_their_own_sessions_and_queues(window, sftp_server, local_root, remote_root, tmp_path):
+    from sftp_server import SFTPTestServer
+
+    other_root = tmp_path / "other-remote"
+    other_root.mkdir()
+    (other_root / "on-second.txt").write_text("2")
+    other = SFTPTestServer(str(other_root))
+    try:
+        assert connect(window, sftp_server)
+        first = window.tab
+        assert window.tab_widget.tabBar().isHidden()  # one tab: looks like before
+        window.answers = [True]
+        assert window.open_session({"host": "127.0.0.1", "port": other.port, "username": USERNAME,
+                                    "password": PASSWORD})
+        second = window.tab
+        settle(window.remote)
+        assert second is not first and len(window.tabs) == 2 and not window.tab_widget.tabBar().isHidden()
+        assert second.session is not first.session and second.queue is not first.queue
+        assert names(window.remote) == ["on-second.txt"]
+        assert f":{other.port}" in window.windowTitle()
+
+        # Upload from the second tab goes to the second server, even after switching back.
+        (local_root / "up.txt").write_text("up")
+        window.local.refresh()
+        window.upload([str(local_root / "up.txt")], "/", ask_target=False)
+        window.tab_widget.setCurrentIndex(0)
+        assert window.tab is first and f":{sftp_server.port}" in window.windowTitle()
+        window.wait_for_transfers()
+        assert (other_root / "up.txt").read_text() == "up" and not (remote_root / "up.txt").exists()
+        assert window.transfer_stack.currentWidget() is first.transfer_panel
+
+        # Closing a tab disconnects only that session; the last tab is kept.
+        assert window.close_tab(window.tab_widget.indexOf(second.splitter))
+        assert len(window.tabs) == 1 and not second.session.is_connected() and first.session.is_connected()
+        assert window.close_tab()
+        assert len(window.tabs) == 1 and not window.session.is_connected()
+    finally:
+        other.stop()
+
+
+def test_close_tab_with_transfers_asks(window, sftp_server):
+    import threading
+
+    assert connect(window, sftp_server)
+    window.add_tab()
+    window.tab_widget.setCurrentIndex(0)
+    gate, started = threading.Event(), threading.Event()
+    job = _blocking_job(window, gate, started)
+    _wait(started, window)
+    window.answers = [False]
+    assert not window.close_tab(0) and len(window.tabs) == 2
+    window.answers = [True]
+    assert window.close_tab(0) and len(window.tabs) == 1
+    window.wait_for_transfers()
+    assert job.status in ("Cancelled", "Failed")
