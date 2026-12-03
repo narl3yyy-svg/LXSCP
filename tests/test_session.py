@@ -482,3 +482,25 @@ def test_unique_name():
     assert unique_name("a.txt", taken.__contains__) == "a (2).txt"
     assert unique_name(".bashrc", lambda n: False) == ".bashrc (1)"
     assert unique_name("archive", lambda n: False) == "archive (1)"
+
+
+def test_cancelled_transfer_does_not_ask_about_errors(session, local_root):
+    cancel = threading.Event()
+    (local_root / "a.txt").write_bytes(os.urandom(200_000))
+    asked = []
+
+    def progress(done, total, name):
+        if done > 0:  # mid-copy
+            cancel.set()
+            raise OSError("connection closed")  # what a cancel often looks like
+
+    with pytest.raises(TransferCancelled):
+        session.upload([str(local_root / "a.txt")], "/", progress=progress, cancel_event=cancel,
+                       on_error=lambda path, exc: asked.append(path) or "retry")
+    assert asked == []
+
+
+def test_file_entries_have_no_instance_dict():
+    from lxscp.core import FileEntry
+
+    assert not hasattr(FileEntry("a", "/a", False), "__dict__")

@@ -123,11 +123,16 @@ class TransferQueue:
     def __init__(self, on_change: Optional[Callable[[TransferJob], None]] = None,
                  on_error: Optional[Callable[[TransferJob, str, BaseException], str]] = None,
                  on_finished: Optional[Callable[[TransferJob], None]] = None,
-                 max_parallel: int = 1):
+                 max_parallel: int = 1,
+                 on_removed: Optional[Callable[[TransferJob], None]] = None,
+                 max_finished: int = 200):
         self.on_change = on_change
         self.on_error = on_error
         # How job.on_finished is invoked; the GUI passes a function that calls it on its own thread.
         self.on_finished = on_finished
+        # Told about jobs dropped from the list because too many finished ones were kept.
+        self.on_removed = on_removed
+        self.max_finished = max(1, max_finished)
         self.max_parallel = max(1, max_parallel)
         self._jobs: List[TransferJob] = []
         self._cond = threading.Condition()
@@ -225,6 +230,23 @@ class TransferQueue:
             self._cond.notify_all()
         self._changed(job)
 
+    def _trim_finished(self) -> List[TransferJob]:
+        """Forget the oldest finished jobs beyond ``max_finished``, so a long session doesn't grow
+        without bound. Successful jobs go first; failed and cancelled ones stay longer for Retry."""
+        with self._cond:
+            finished = [j for j in self._jobs if j.finished]
+            excess = len(finished) - self.max_finished
+            if excess <= 0:
+                return []
+            done = [j for j in finished if j.status == DONE]
+            others = [j for j in finished if j.status != DONE]
+            drop = (done + others)[:excess]
+            dropped = set(map(id, drop))
+            self._jobs = [j for j in self._jobs if id(j) not in dropped]
+        for job in drop:
+            job.run = job.on_finished = None  # release the closures (paths, sessions, callbacks)
+        return drop
+
     def clear_completed(self) -> List[TransferJob]:
         with self._cond:
             removed = [j for j in self._jobs if j.status == DONE]
@@ -294,10 +316,15 @@ class TransferQueue:
             with self._cond:
                 job._active_time += time.monotonic() - job._started
                 job.status = status
-                self._running -= 1
-                self._cond.notify_all()
+            # Report the result before counting the job as no longer running, so anyone waiting
+            # for the queue to go idle also sees the result delivered.
             self._changed(job)
             self._finished(job)
+            for removed in self._trim_finished():
+                self._notify(self.on_removed, removed)
+            with self._cond:
+                self._running -= 1
+                self._cond.notify_all()
 
     def _wait_while_paused(self, job: TransferJob) -> None:
         if not job.paused:
@@ -314,14 +341,24 @@ class TransferQueue:
                 job.status = RUNNING
         self._changed(job)
 
+    @staticmethod
+    def _notify(callback, job: TransferJob) -> None:
+        """Call a listener without letting its failure kill the worker thread.
+
+        A listener can disappear while a job is still reporting (e.g. its tab was closed and
+        the Qt object behind the callback deleted); the job must still wind down cleanly.
+        """
+        if callback is None:
+            return
+        try:
+            callback(job)
+        except RuntimeError:
+            pass
+
     def _changed(self, job: TransferJob) -> None:
-        if self.on_change is not None:
-            self.on_change(job)
+        self._notify(self.on_change, job)
 
     def _finished(self, job: TransferJob) -> None:
         if job.on_finished is None:
             return
-        if self.on_finished is not None:
-            self.on_finished(job)
-        else:
-            job.on_finished(job)
+        self._notify(self.on_finished if self.on_finished is not None else job.on_finished, job)

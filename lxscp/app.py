@@ -116,21 +116,27 @@ class SessionTab:
         self.splitter.setChildrenCollapsible(False)
         self.site = ""  # saved site name of the current connection
 
-        self.queue_signals = QueueSignals(window)
-        self.queue = TransferQueue(on_change=lambda job: self.queue_signals.changed.emit(self, job),
+        # The window's QueueSignals carries this tab's queue events to the GUI thread. Nothing
+        # Qt-owned is created per tab outside the tab's own widgets, so closing a tab frees it all.
+        signals = window.queue_signals
+        self.queue = TransferQueue(on_change=lambda job: signals.changed.emit(self, job),
                                    on_error=window._ask_job_error,
-                                   on_finished=self.queue_signals.finished.emit)
-        self.queue_signals.changed.connect(window._on_job_changed)
+                                   on_finished=signals.finished.emit,
+                                   on_removed=lambda job: signals.removed.emit(self, job))
         self.transfer_panel = TransferPanel(self.queue)
         self.transfer_session: Optional[RemoteSession] = None
         self.transfer_lock = threading.Lock()
 
         # Keep remote folder up to date: {"local", "remote", "snapshot"} while active.
         self.keep_up: Optional[dict] = None
-        self.keep_watcher = QFileSystemWatcher(window)
-        self.keep_timer = QTimer(window)
+        self.keep_watcher = QFileSystemWatcher(self.splitter)
+        self.keep_timer = QTimer(self.splitter)
         self.keep_timer.setSingleShot(True)
         self.keep_timer.setInterval(1000)
+        # Finished transfers ask for a refresh; a burst of them is folded into one listing.
+        self.refresh_timer = QTimer(self.splitter)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.setInterval(150)
 
         for panel in (self.local, self.remote):
             panel.set_show_hidden(window.show_hidden)
@@ -143,7 +149,24 @@ class SessionTab:
         self.keep_watcher.fileChanged.connect(lambda _p: self.keep_up and self.keep_timer.start())
         self.keep_timer.timeout.connect(lambda: window._upload_keep_up_changes(self))
         self.remote.bookmark_menu.aboutToShow.connect(lambda: window._fill_bookmark_menu(self))
+        self.refresh_timer.timeout.connect(self._refresh_now)
         self.local.navigate(local_dir)
+
+    def schedule_refresh(self) -> None:
+        self.refresh_timer.start()
+
+    def _refresh_now(self) -> None:
+        self.local.refresh()
+        if self.session.is_connected():
+            self.remote.refresh()
+
+    def dispose(self) -> None:
+        """Let go of everything once the tab is closed: no thread or listener outlives it."""
+        self.refresh_timer.stop()
+        self.keep_timer.stop()
+        self.queue.close(timeout=0)  # cancels; its thread ends after the current step
+        self.queue.on_change = self.queue.on_finished = self.queue.on_removed = None
+        self.remote.shutdown(timeout_ms=0)  # late listings are ignored, never touch the widgets
 
     def transfer_channel(self) -> RemoteSession:
         """The SFTP channel transfers use (a second one on the same connection). Called from the queue thread."""
@@ -181,6 +204,9 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._ready = False
         self.gui = GuiCaller(self)
+        self.queue_signals = QueueSignals(self)
+        self.queue_signals.changed.connect(self._on_job_changed)
+        self.queue_signals.removed.connect(self._on_job_removed)
         self._edit_jobs: Dict[str, TransferJob] = {}
         self.transfer_stack = QStackedWidget()
         self.transfer_dock = QDockWidget("Transfers", self)
@@ -304,10 +330,20 @@ class MainWindow(QMainWindow):
         self.tab_widget.removeTab(self.tab_widget.indexOf(tab.splitter))
         self.transfer_stack.removeWidget(tab.transfer_panel)
         self.tabs.remove(tab)
+        tab.dispose()
+        self._forget_edits(tab)
         tab.splitter.deleteLater()
         tab.transfer_panel.deleteLater()
         self._on_tab_changed()
         return True
+
+    def _forget_edits(self, tab: SessionTab) -> None:
+        """Stop watching files opened for editing from a closed tab (their server is gone)."""
+        for path in [p for p, owner in self.edit_owner.items() if owner is tab]:
+            self.watcher.removePath(path)
+            for table in (self.edited, self.edit_mtimes, self.edit_remote_state, self.edit_owner, self._edit_jobs):
+                table.pop(path, None)
+            self._pending_uploads.discard(path)
 
     def _tab_at(self, index: int) -> SessionTab:
         widget = self.tab_widget.widget(index)
@@ -731,6 +767,8 @@ class MainWindow(QMainWindow):
 
     def _ask_job_error(self, job: TransferJob, path: str, error: BaseException) -> str:
         """Per-file error in a queued transfer: ask on the GUI thread (Retry/Skip/Skip all/Abort)."""
+        if job.cancel_event.is_set() or self._closing:
+            return ABORT  # cancelled (or its tab closed): nobody to ask
         title = _TITLES.get(job.kind, "Transfer")
         return self.gui.call(lambda: self.ask_transfer_error(title, path, error_text(error)))
 
@@ -771,9 +809,11 @@ class MainWindow(QMainWindow):
             left = f", {len(job.result.left_alone)} left as they were" if job.result.left_alone else ""
             self.statusBar().showMessage(
                 f"{title} {what} to {job.destination}: {job.result.copied} file(s) copied{left}", 5000)
-        tab.local.refresh()
-        if tab.session.is_connected():
-            tab.remote.refresh()
+        tab.schedule_refresh()
+
+    def _on_job_removed(self, tab: SessionTab, job: TransferJob) -> None:
+        if tab in self.tabs:
+            tab.transfer_panel.remove_job(job)
 
     def _on_job_changed(self, tab: SessionTab, job: TransferJob) -> None:
         if self._closing or tab not in self.tabs:
@@ -801,6 +841,9 @@ class MainWindow(QMainWindow):
                     time.sleep(0.005)
                 if all(t.queue.is_idle() for t in self.tabs):
                     for t in self.tabs:
+                        if t.refresh_timer.isActive():  # don't wait out the refresh delay
+                            t.refresh_timer.stop()
+                            t._refresh_now()
                         t.remote.wait_idle()
                     return True
             time.sleep(0.005)

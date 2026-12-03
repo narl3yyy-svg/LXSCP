@@ -205,3 +205,53 @@ def test_closed_queue_refuses_jobs():
     q.close()
     with pytest.raises(RuntimeError):
         q.add(job(recorder([], "x")))
+
+
+# -- memory and stability ----------------------------------------------------------------------
+
+
+def test_finished_jobs_are_trimmed_oldest_successes_first():
+    removed = []
+    q = TransferQueue(on_removed=removed.append, max_finished=3)
+    try:
+        failed = q.add(job(lambda j, c: (_ for _ in ()).throw(OSError("x")), "failed"))
+        done = [q.add(job(recorder([], f"d{i}"), f"d{i}")) for i in range(4)]
+        assert q.wait_idle()
+        assert failed in q.jobs  # failed jobs are kept longer, for Retry
+        assert removed == done[:2] and len(q.jobs) == 3
+        assert all(j.run is None for j in removed)  # closures released
+    finally:
+        q.close()
+
+
+def test_listener_errors_do_not_kill_the_worker():
+    def gone(_job):
+        raise RuntimeError("wrapped C/C++ object has been deleted")
+
+    q = TransferQueue(on_change=gone)
+    try:
+        first = q.add(job(recorder([], "a"), "a"))
+        second = q.add(job(recorder([], "b"), "b"))
+        assert q.wait_idle() and first.status == DONE and second.status == DONE
+    finally:
+        q.close()
+
+
+def test_results_are_delivered_before_the_queue_reports_idle():
+    delivered = []
+    q = TransferQueue(on_finished=lambda j: (time.sleep(0.05), delivered.append(j)))
+    try:
+        j = q.add(job(recorder([], "a"), "a", on_finished=lambda _j: None))
+        assert q.wait_idle() and delivered == [j]
+    finally:
+        q.close()
+
+
+def test_close_without_waiting_stops_the_thread():
+    gate, started = threading.Event(), threading.Event()
+    q = TransferQueue()
+    j = q.add(job(blocking(gate, started)))
+    started.wait(2)
+    q.close(timeout=0)
+    wait_for(lambda: not any(t.is_alive() for t in q._threads))
+    assert j.status == CANCELLED

@@ -21,7 +21,8 @@ between them over SSH/SFTP.
   files copy. The *Transfers* panel at the bottom shows each job's progress, speed and status, with
   **Pause**, **Resume**, **Cancel**, **Retry** and **Clear completed**; the status bar shows the overall
   progress. Transfers use their own SFTP channel, run one at a time, and saving an edited file jumps
-  to the front of the queue. *View > Transfers* shows or hides the panel
+  to the front of the queue. *View > Transfers* shows or hides the panel. The list keeps the last 200
+  finished transfers (failed ones are kept longest, so you can still Retry them)
 - **Safe transfers**: files are written to a temporary `.name.lxscp-part` file and only moved over the
   target once complete, so a dropped connection or a full disk never leaves a half-written file behind.
   Overwriting a file keeps its permissions

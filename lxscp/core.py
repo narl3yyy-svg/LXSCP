@@ -11,6 +11,7 @@ import posixpath
 import pwd
 import shutil
 import stat
+import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -71,7 +72,7 @@ def known_hosts_file() -> str:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)  # no per-entry __dict__: big folders hold thousands of these
 class FileEntry:
     name: str
     path: str
@@ -362,7 +363,7 @@ def _remote_owner(attr: paramiko.SFTPAttributes) -> str:
     if longname:
         parts = longname.split()
         if len(parts) >= 4 and parts[0][:1] in "-dlcbps":
-            return parts[2]
+            return sys.intern(parts[2])  # one shared string per owner, not one per file
     uid = getattr(attr, "st_uid", None)
     return "" if uid is None else str(uid)
 
@@ -1018,6 +1019,9 @@ def _attempt(action: Callable[[], object], path: str, on_error: Optional[ErrorCa
         except TransferCancelled:
             raise
         except Exception as exc:  # noqa: BLE001 - handed to the caller's error callback
+            # Cancelling often breaks the file being copied (e.g. the connection is closed):
+            # that is the cancel, not an error to ask the user about.
+            _check_cancel(state.get("cancel_event"))
             if on_error is None:
                 raise
             answer = SKIP if state.get("skip_all") else on_error(path, exc)
@@ -1034,7 +1038,7 @@ def _run_jobs(dirs: List[str], make_dir, jobs: List[_Job], copy, progress, cance
               on_error: Optional[ErrorCallback] = None,
               resolver: Optional[_ConflictResolver] = None) -> TransferResult:
     result = TransferResult(total=len(jobs))
-    state = {"result": result, "skip_all": False}
+    state = {"result": result, "skip_all": False, "cancel_event": cancel_event}
     total = sum(job[2] for job in jobs)
     done = 0
     try:

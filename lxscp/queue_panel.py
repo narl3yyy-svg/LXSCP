@@ -41,6 +41,7 @@ class QueueSignals(QObject):
 
     changed = pyqtSignal(object, object)  # owner (e.g. the session tab), TransferJob
     finished = pyqtSignal(object)  # TransferJob whose on_finished should run on the GUI thread
+    removed = pyqtSignal(object, object)  # owner, TransferJob dropped from the list
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -117,11 +118,16 @@ class TransferPanel(QWidget):
 
     def clear_completed(self) -> None:
         for job in self.queue.clear_completed():
-            item = self._items.pop(job.id, None)
-            self._bars.pop(job.id, None)
-            self._jobs.pop(job.id, None)
-            if item is not None:
-                self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item))
+            self.remove_job(job)
+
+    def remove_job(self, job: TransferJob) -> None:
+        """Drop a job's row and its progress bar widget."""
+        item = self._items.pop(job.id, None)
+        self._bars.pop(job.id, None)
+        self._jobs.pop(job.id, None)
+        if item is not None:
+            self.tree.removeItemWidget(item, 2)
+            self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item))
         self._update_buttons()
 
     def update_job(self, job: TransferJob) -> None:

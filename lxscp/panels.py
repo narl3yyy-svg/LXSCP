@@ -38,6 +38,9 @@ from lxscp.core import (
 )
 from lxscp.dialogs import Worker
 
+# Background listings that are still running, kept alive even if their panel is gone.
+_RUNNING: set = set()
+
 # Called with (entries, None) on success or (None, error) on failure.
 ListingDone = Callable[[Optional[List[FileEntry]], Optional[BaseException]], None]
 
@@ -246,6 +249,7 @@ class FilePanel(QWidget):
         self.side = side
         self.current_path = ""
         self._icons = {}
+        self._ext_icons: dict = {}  # extension -> icon name
         self._mime_db = QMimeDatabase()
 
         self.title_label = QLabel(title)
@@ -513,8 +517,16 @@ class FilePanel(QWidget):
             key = "folder-link" if entry.is_link else "folder"
             fallback = QStyle.StandardPixmap.SP_DirLinkIcon if entry.is_link else QStyle.StandardPixmap.SP_DirIcon
         else:
-            key = self._mime_db.mimeTypeForFile(entry.name, QMimeDatabase.MatchMode.MatchExtension).iconName()
+            # The icon only depends on the extension: look the MIME type up once per extension,
+            # not once per file (this is the slow part of showing a big folder).
+            ext = os.path.splitext(entry.name)[1].lower()
+            key = self._ext_icons.get(ext)
+            if key is None:
+                key = self._ext_icons[ext] = self._mime_db.mimeTypeForFile(
+                    entry.name, QMimeDatabase.MatchMode.MatchExtension).iconName()
             fallback = QStyle.StandardPixmap.SP_FileLinkIcon if entry.is_link else QStyle.StandardPixmap.SP_FileIcon
+            if entry.is_link:
+                key += "#link"
         if key not in self._icons:
             self._icons[key] = QIcon.fromTheme(key, self.style().standardIcon(fallback))
         return self._icons[key]
@@ -684,13 +696,17 @@ class RemotePanel(FilePanel):
         return self.session.list_dir(path)
 
     def _start_worker(self, fn, on_success, on_failure) -> Worker:
-        worker = Worker(fn, self)
+        # No Qt parent: if the panel (its tab) is closed while this runs, Qt must not destroy a
+        # running thread. _RUNNING keeps it alive until it has finished; late results are ignored.
+        worker = Worker(fn)
         worker.succeeded.connect(on_success)
         worker.failed.connect(on_failure)
         self._workers.add(worker)
+        _RUNNING.add(worker)
 
         def finished():
             self._workers.discard(worker)
+            _RUNNING.discard(worker)
             worker.deleteLater()
 
         worker.finished.connect(finished)
@@ -727,8 +743,13 @@ class RemotePanel(FilePanel):
         QCoreApplication.processEvents()
 
     def shutdown(self, timeout_ms: int = 3000) -> None:
-        """Drop pending results and wait for background listings to end (before the window closes)."""
+        """Drop pending results and wait (up to ``timeout_ms``) for background listings to end.
+
+        With ``timeout_ms=0`` it only drops them: the threads finish on their own.
+        """
         self._request += 1
+        if not timeout_ms:
+            return
         for worker in list(self._workers):
             worker.wait(timeout_ms)
 

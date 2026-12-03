@@ -1134,3 +1134,74 @@ def test_login_dialog_warns_when_no_keyring(qapp, tmp_path):
     d2.inform = lambda title, text: messages.append(text)
     d2.save_password.click()
     assert len(messages) == 1
+
+
+# -- memory and stability ----------------------------------------------------------------------
+
+
+def _settle_closed(seconds=1.0):
+    import gc
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    gc.collect()
+
+
+def test_closing_a_tab_while_it_lists_is_safe_and_frees_it(window, sftp_server, remote_root):
+    import weakref
+
+    from lxscp import panels
+
+    for i in range(500):
+        (remote_root / f"f{i}").write_text("x")
+    params = {"host": "127.0.0.1", "port": sftp_server.port, "username": USERNAME, "password": PASSWORD}
+    window.answers = [True]
+    assert connect(window, sftp_server)
+    refs = []
+    for _ in range(3):
+        assert window.open_session(params)
+        window.remote.navigate("/")  # a listing still running when the tab closes
+        refs.append(weakref.ref(window.tab))
+        assert window.close_tab(ask=False)
+    _settle_closed()
+    assert len(window.tabs) == 1
+    assert all(r() is None for r in refs)  # closed tabs are freed
+    assert not panels._RUNNING
+
+
+def test_closing_a_tab_mid_transfer_cancels_without_asking(window, sftp_server, local_root, monkeypatch):
+    (local_root / "big.bin").write_bytes(os.urandom(20_000_000))
+    asked = []
+    monkeypatch.setattr(window, "ask_transfer_error", lambda *a: asked.append(a) or "abort")
+    params = {"host": "127.0.0.1", "port": sftp_server.port, "username": USERNAME, "password": PASSWORD}
+    window.answers = [True]
+    assert connect(window, sftp_server)
+    assert window.open_session(params)
+    tab = window.tab
+    window.upload([str(local_root / "big.bin")], "/", ask_target=False)
+    deadline = time.monotonic() + 5
+    while not any(j.status == "Running" for j in tab.queue.jobs) and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.005)
+    assert window.close_tab(ask=False)
+    deadline = time.monotonic() + 10
+    while any(t.is_alive() for t in tab.queue._threads) and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert not any(t.is_alive() for t in tab.queue._threads)
+    assert asked == [] and tab.queue.jobs[0].status in ("Cancelled", "Failed")
+
+
+def test_burst_of_finished_jobs_refreshes_once(window, sftp_server, local_root, monkeypatch):
+    for i in range(5):
+        (local_root / f"f{i}.txt").write_text("x")
+    assert connect(window, sftp_server)
+    calls = []
+    original = window.remote.refresh
+    monkeypatch.setattr(window.remote, "refresh", lambda: (calls.append(1), original()))
+    for i in range(5):
+        window.upload([str(local_root / f"f{i}.txt")], "/", ask_target=False)
+    window.wait_for_transfers()
+    assert 1 <= len(calls) < 5
