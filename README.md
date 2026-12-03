@@ -171,7 +171,7 @@ Ubuntu / Debian:
 
 ```bash
 ./packaging/debian/build-deb.sh
-sudo apt install --reinstall ./dist/lxscp_0.3.0_all.deb
+sudo apt install --reinstall ./dist/lxscp_0.3.1_all.deb
 ```
 
 Arch Linux:
