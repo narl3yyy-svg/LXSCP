@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from typing import Callable, Dict, List, Optional, Tuple
 
 import paramiko
@@ -97,6 +98,13 @@ def app_icon() -> QIcon:
     return QIcon.fromTheme("lxscp", icon)
 
 
+def _call(ref: "weakref.ref", fn) -> None:
+    """Call ``fn(obj)`` if the weakly referenced ``obj`` still exists."""
+    obj = ref()
+    if obj is not None:
+        fn(obj)
+
+
 class SessionTab:
     """One tab: a connection with its own panels, transfer queue and transfer channel.
 
@@ -118,11 +126,14 @@ class SessionTab:
 
         # The window's QueueSignals carries this tab's queue events to the GUI thread. Nothing
         # Qt-owned is created per tab outside the tab's own widgets, so closing a tab frees it all.
+        # Callbacks reach this tab through a weak reference, so they never keep a closed tab alive
+        # (Qt drops connections and deleted widgets only later, from its event loop).
+        me = weakref.ref(self)
         signals = window.queue_signals
-        self.queue = TransferQueue(on_change=lambda job: signals.changed.emit(self, job),
+        self.queue = TransferQueue(on_change=lambda job: signals.changed.emit(me(), job),
                                    on_error=window._ask_job_error,
                                    on_finished=signals.finished.emit,
-                                   on_removed=lambda job: signals.removed.emit(self, job))
+                                   on_removed=lambda job: signals.removed.emit(me(), job))
         self.transfer_panel = TransferPanel(self.queue)
         self.transfer_session: Optional[RemoteSession] = None
         self.transfer_lock = threading.Lock()
@@ -145,12 +156,16 @@ class SessionTab:
             panel.tree.customContextMenuRequested.connect(lambda pos, p=panel: window._context_menu(p, pos))
         self.remote.tree.files_dropped.connect(window._on_drop_remote)
         self.local.tree.files_dropped.connect(window._on_drop_local)
-        self.keep_watcher.directoryChanged.connect(lambda _p: self.keep_up and self.keep_timer.start())
-        self.keep_watcher.fileChanged.connect(lambda _p: self.keep_up and self.keep_timer.start())
-        self.keep_timer.timeout.connect(lambda: window._upload_keep_up_changes(self))
-        self.remote.bookmark_menu.aboutToShow.connect(lambda: window._fill_bookmark_menu(self))
-        self.refresh_timer.timeout.connect(self._refresh_now)
+        self.keep_watcher.directoryChanged.connect(lambda _p: _call(me, SessionTab._on_keep_up_change))
+        self.keep_watcher.fileChanged.connect(lambda _p: _call(me, SessionTab._on_keep_up_change))
+        self.keep_timer.timeout.connect(lambda: _call(me, window._upload_keep_up_changes))
+        self.remote.bookmark_menu.aboutToShow.connect(lambda: _call(me, window._fill_bookmark_menu))
+        self.refresh_timer.timeout.connect(lambda: _call(me, SessionTab._refresh_now))
         self.local.navigate(local_dir)
+
+    def _on_keep_up_change(self) -> None:
+        if self.keep_up:
+            self.keep_timer.start()  # debounce: wait until saving has settled
 
     def schedule_refresh(self) -> None:
         self.refresh_timer.start()
@@ -164,6 +179,15 @@ class SessionTab:
         """Let go of everything once the tab is closed: no thread or listener outlives it."""
         self.refresh_timer.stop()
         self.keep_timer.stop()
+        # Drop the callbacks that point back at this tab: Qt deletes the closed tab's widgets
+        # (and with them these objects) only later, and until then they would keep it alive.
+        for signal in (self.keep_watcher.directoryChanged, self.keep_watcher.fileChanged,
+                       self.keep_timer.timeout, self.refresh_timer.timeout,
+                       self.remote.bookmark_menu.aboutToShow):
+            try:
+                signal.disconnect()
+            except TypeError:
+                pass  # nothing connected
         self.queue.close(timeout=0)  # cancels; its thread ends after the current step
         self.queue.on_change = self.queue.on_finished = self.queue.on_removed = None
         self.remote.shutdown(timeout_ms=0)  # late listings are ignored, never touch the widgets
