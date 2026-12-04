@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lxscp"
-version = "0.3.1"
+version = "0.4.0"
 description = "A WinSCP-style graphical SFTP client for Linux and macOS"
 readme = "README.md"
 license = "MIT"

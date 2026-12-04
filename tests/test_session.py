@@ -66,6 +66,15 @@ def test_list_dir(session, remote_root):
     assert by_name["sub"].mode != 0
 
 
+def test_read_bytes_into_memory(session, remote_root):
+    (remote_root / "pic.png").write_bytes(b"x" * 5000)
+    assert session.read_bytes("/pic.png", 5000) == b"x" * 5000
+    with pytest.raises(ValueError, match="too big"):
+        session.read_bytes("/pic.png", 4999)
+    with pytest.raises(FileNotFoundError):
+        session.read_bytes("/missing.png", 100)
+
+
 def test_upload_and_download_tree(session, local_root, remote_root, tmp_path):
     src = local_root / "project"
     (src / "nested" / "deep").mkdir(parents=True)

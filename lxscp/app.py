@@ -55,7 +55,8 @@ from lxscp.core import (
     trust_host_key,
 )
 from lxscp.dialogs import ConflictDialog, GuiCaller, LoginDialog, PropertiesDialog, SyncDialog, Worker, run_worker_modal
-from lxscp.panels import FilePanel, LocalPanel, RemotePanel
+from lxscp.panels import DETAILS, ICONS, FilePanel, LocalPanel, RemotePanel
+from lxscp.preview import ImagePreview, is_image
 from lxscp.queue_panel import QueueSignals, TransferPanel
 from lxscp.sites import SiteStore
 from lxscp.sshconfig import lookup as ssh_lookup
@@ -151,15 +152,17 @@ class SessionTab:
 
         for panel in (self.local, self.remote):
             panel.set_show_hidden(window.show_hidden)
+            panel.set_view_mode(window.view_mode(panel.side))
             panel.activated.connect(lambda p=panel: window._set_active(p))
             panel.file_opened.connect(lambda entry, p=panel: window._open_file(p, entry))
-            panel.tree.customContextMenuRequested.connect(lambda pos, p=panel: window._context_menu(p, pos))
+            panel.preview_requested.connect(lambda entry, p=panel: window.preview_image(p, entry))
+            panel.view_mode_changed.connect(lambda mode, p=panel: window._remember_view_mode(p, mode))
+            panel.context_menu_requested.connect(lambda pos, p=panel: window._context_menu(p, pos))
         self.remote.tree.files_dropped.connect(window._on_drop_remote)
         self.local.tree.files_dropped.connect(window._on_drop_local)
         self.keep_watcher.directoryChanged.connect(lambda _p: _call(me, SessionTab._on_keep_up_change))
         self.keep_watcher.fileChanged.connect(lambda _p: _call(me, SessionTab._on_keep_up_change))
         self.keep_timer.timeout.connect(lambda: _call(me, window._upload_keep_up_changes))
-        self.remote.bookmark_menu.aboutToShow.connect(lambda: _call(me, window._fill_bookmark_menu))
         self.refresh_timer.timeout.connect(lambda: _call(me, SessionTab._refresh_now))
         self.local.navigate(local_dir)
 
@@ -182,14 +185,14 @@ class SessionTab:
         # Drop the callbacks that point back at this tab: Qt deletes the closed tab's widgets
         # (and with them these objects) only later, and until then they would keep it alive.
         for signal in (self.keep_watcher.directoryChanged, self.keep_watcher.fileChanged,
-                       self.keep_timer.timeout, self.refresh_timer.timeout,
-                       self.remote.bookmark_menu.aboutToShow):
+                       self.keep_timer.timeout, self.refresh_timer.timeout):
             try:
                 signal.disconnect()
             except TypeError:
                 pass  # nothing connected
         self.queue.close(timeout=0)  # cancels; its thread ends after the current step
         self.queue.on_change = self.queue.on_finished = self.queue.on_removed = None
+        self.local.shutdown()  # stops thumbnail loading
         self.remote.shutdown(timeout_ms=0)  # late listings are ignored, never touch the widgets
 
     def transfer_channel(self) -> RemoteSession:
@@ -223,6 +226,7 @@ class MainWindow(QMainWindow):
         self.busy = False
         self.last_login: Optional[dict] = None
         self.show_hidden = self.settings.value("show_hidden", True, type=bool)
+        self._preview: Optional[ImagePreview] = None
 
         # Transfers run in background queues (one per tab) on their own SFTP channel; only connecting is modal.
         self._closing = False
@@ -381,8 +385,11 @@ class MainWindow(QMainWindow):
         tab.queue.cancel_all()
         tab.close_transfer_channel()
         tab.session.disconnect()
+        if self._preview is not None and self._preview.panel in (tab.local, tab.remote):
+            self._preview.close()
         if timeout:
             tab.queue.close(timeout=timeout)
+            tab.local.shutdown()
             tab.remote.shutdown()
 
     def _on_tab_changed(self, *_):
@@ -466,8 +473,14 @@ class MainWindow(QMainWindow):
                                             "Ctrl+Shift+." if sys.platform == "darwin" else "Ctrl+H")
         self.act_show_hidden.setCheckable(True)
         self.act_show_hidden.setChecked(self.show_hidden)
-        self.act_add_bookmark = self._action("&Bookmark This Folder", self.add_bookmark, "Ctrl+B", "bookmark-new",
-                                             None, "Remember the current remote folder for this site (Ctrl+B)")
+        self.act_preview = self._action("&Preview Image", self.preview_focused, "F3", "image-x-generic", None,
+                                        "Show the image without downloading it (F3, Space or double-click)")
+        self.act_view_details = self._action("&Details", lambda: self.set_view_mode(DETAILS), "Ctrl+1",
+                                             "view-list-details")
+        self.act_view_icons = self._action("&Icons (Image Thumbnails)", lambda: self.set_view_mode(ICONS), "Ctrl+2",
+                                           "view-list-icons")
+        for action in (self.act_view_details, self.act_view_icons):
+            action.setCheckable(True)
         self.act_copy_path = self._action("Copy &Path", self.copy_path, None, "edit-copy")
         self.act_copy_url = self._action("Copy sftp:// &URL", self.copy_url, None, "edit-copy")
         self.act_open_folder = self._action("Open Containing &Folder", self.open_containing_folder, None, "folder-open")
@@ -483,16 +496,18 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self.act_quit)
         m = bar.addMenu("&Files")
-        m.addActions([self.act_edit, self.act_copy, self.act_copy_to, self.act_upload, self.act_download])
+        m.addActions([self.act_preview, self.act_edit, self.act_copy, self.act_copy_to, self.act_upload,
+                      self.act_download])
         m.addSeparator()
         m.addActions([self.act_rename, self.act_delete, self.act_delete_permanently, self.act_mkdir, self.act_props])
         m = bar.addMenu("&Commands")
         m.addActions([self.act_compare, self.act_compare_recursive])
         m.addSeparator()
         m.addActions([self.act_sync, self.act_keep_up])
-        m.addSeparator()
-        m.addAction(self.act_add_bookmark)
         m = bar.addMenu("&View")
+        m.addActions([self.act_view_details, self.act_view_icons])
+        m.aboutToShow.connect(self._update_view_actions)
+        m.addSeparator()
         m.addAction(self.act_refresh)
         m.addAction(self.act_show_hidden)
         m.addSeparator()
@@ -515,8 +530,12 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
 
     def _context_menu(self, panel: FilePanel, pos):
+        """``pos`` is a global position."""
         self._set_active(panel)
         menu = QMenu(self)
+        focused = panel.focused_entry()
+        if focused is not None and is_image(focused):
+            menu.addAction(self.act_preview)
         if panel is self.local:
             menu.addActions([self.act_edit, self.act_upload])
         else:
@@ -531,10 +550,13 @@ class MainWindow(QMainWindow):
         if panel is self.local:
             menu.addAction(self.act_open_folder)
         else:
-            menu.addActions([self.act_copy_url, self.act_terminal, self.act_add_bookmark])
+            menu.addActions([self.act_copy_url, self.act_terminal])
         menu.addSeparator()
+        view = menu.addMenu("&View")
+        self._update_view_actions()
+        view.addActions([self.act_view_details, self.act_view_icons])
         menu.addAction(self.act_refresh)
-        menu.exec(panel.tree.viewport().mapToGlobal(pos))
+        menu.exec(pos)
 
     # ------------------------------------------------------------------ state
 
@@ -560,8 +582,7 @@ class MainWindow(QMainWindow):
                                           f"Commands > Keep Remote Folder Up to Date turns it off.")
         connected = self.session.is_connected()
         for action in (self.act_disconnect, self.act_upload, self.act_download, self.act_copy, self.act_copy_to,
-                       self.act_compare, self.act_sync, self.act_keep_up, self.act_copy_url, self.act_terminal,
-                       self.act_add_bookmark):
+                       self.act_compare, self.act_sync, self.act_keep_up, self.act_copy_url, self.act_terminal):
             action.setEnabled(connected)
         self.remote.setEnabled(connected)
         if connected:
@@ -971,44 +992,43 @@ class MainWindow(QMainWindow):
             tab.local.set_show_hidden(checked)
             tab.remote.set_show_hidden(checked)
 
-    def _bookmark_site(self, tab: SessionTab):
-        return self.site_store.find(tab.site) if tab.site else None
+    def view_mode(self, side: str) -> str:
+        """The view (Details or Icons) last chosen for the local or the remote panel."""
+        return self.settings.value(f"view_mode/{side}", DETAILS, type=str)
 
-    def add_bookmark(self) -> None:
-        tab = self.tab
-        if not self._ensure_connected() or not tab.remote.current_path:
-            return
-        site = self._bookmark_site(tab)
-        if site is None:
-            self.show_error("Bookmarks", "Bookmarks are saved with a site. Save this session as a site in the "
-                                         "login dialog first, then connect with it.")
-            return
-        self.site_store.set_bookmarks(site.name, site.bookmarks + [tab.remote.current_path])
-        self.statusBar().showMessage(f"Bookmarked {tab.remote.current_path} for {site.name}", 5000)
+    def _remember_view_mode(self, panel: FilePanel, mode: str) -> None:
+        self.settings.setValue(f"view_mode/{panel.side}", mode)
+        self._update_view_actions()
 
-    def remove_bookmark(self, path: str) -> None:
-        site = self._bookmark_site(self.tab)
-        if site is not None:
-            self.site_store.set_bookmarks(site.name, [b for b in site.bookmarks if b != path])
+    def set_view_mode(self, mode: str) -> None:
+        """Ctrl+1 / Ctrl+2: Details or Icons for the active panel (remembered for that side)."""
+        self.active_panel.set_view_mode(mode, by_user=True)
+        self.active_panel.view().setFocus()
 
-    def _fill_bookmark_menu(self, tab: SessionTab) -> None:
-        menu = tab.remote.bookmark_menu
-        menu.clear()
-        site = self._bookmark_site(tab)
-        if site is None:
-            note = menu.addAction("Save this session as a site to use bookmarks")
-            note.setEnabled(False)
+    def _update_view_actions(self) -> None:
+        mode = self.active_panel.view_mode
+        self.act_view_details.setChecked(mode == DETAILS)
+        self.act_view_icons.setChecked(mode == ICONS)
+
+    def preview_focused(self) -> None:
+        panel = self.active_panel
+        entry = panel.focused_entry()
+        if entry is None or not is_image(entry):
+            self.statusBar().showMessage("Select an image to preview it", 4000)
             return
-        for path in site.bookmarks:
-            menu.addAction(path, lambda p=path: tab.remote.navigate(p))
-        if not site.bookmarks:
-            empty = menu.addAction("No bookmarks yet")
-            empty.setEnabled(False)
-        menu.addSeparator()
-        menu.addAction(self.act_add_bookmark)
-        current = tab.remote.current_path
-        if current in site.bookmarks:
-            menu.addAction(f"Remove {current}", lambda: self.remove_bookmark(current))
+        self.preview_image(panel, entry)
+
+    def preview_image(self, panel: FilePanel, entry: FileEntry) -> None:
+        """Show an image (and let the user page through the folder's others) without downloading it."""
+        if panel.side == "remote" and not self._ensure_connected():
+            return
+        entries = panel.preview_entries()
+        index = next((i for i, e in enumerate(entries) if e.path == entry.path), None)
+        if index is None:
+            entries, index = [entry], 0
+        if self._preview is None:
+            self._preview = ImagePreview(self)
+        self._preview.show_entries(panel, entries, index)
 
     def _paths_for_copy(self, panel: FilePanel) -> List[str]:
         entries = panel.target_entries()

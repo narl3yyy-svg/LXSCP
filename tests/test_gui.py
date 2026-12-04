@@ -955,35 +955,6 @@ def test_show_hidden_toggle(window, sftp_server, local_root, remote_root):
     assert ".secret" in names(window.local)
 
 
-def test_bookmarks_per_site(window, sftp_server, remote_root):
-    from lxscp.sites import Site
-
-    (remote_root / "www" / "html").mkdir(parents=True)
-    window.site_store.upsert(Site("srv", "127.0.0.1", sftp_server.port, USERNAME, save_password=True),
-                             password=PASSWORD)
-    window.answers = [True]
-    assert window.connect_to({"host": "127.0.0.1", "port": sftp_server.port, "username": USERNAME,
-                              "password": PASSWORD, "site": "srv", "remote_dir": "/www/html"})
-    settle(window.remote)
-    window.add_bookmark()
-    assert window.site_store.find("srv").bookmarks == ["/www/html"]
-    window.remote.navigate("/")
-    settle(window.remote)
-    window._fill_bookmark_menu(window.tab)
-    entries = [a for a in window.remote.bookmark_menu.actions() if a.text() == "/www/html"]
-    entries[0].trigger()
-    settle(window.remote)
-    assert window.remote.current_path == "/www/html"
-
-
-def test_bookmarks_need_a_saved_site(window, sftp_server):
-    assert connect(window, sftp_server)
-    window.add_bookmark()
-    assert window.errors[-1][0] == "Bookmarks"
-    window._fill_bookmark_menu(window.tab)
-    assert "Save this session as a site" in window.remote.bookmark_menu.actions()[0].text()
-
-
 def test_copy_path_and_url(window, sftp_server, local_root, remote_root):
     (local_root / "a.txt").write_text("a")
     (remote_root / "my file.txt").write_text("x")
@@ -1205,3 +1176,249 @@ def test_burst_of_finished_jobs_refreshes_once(window, sftp_server, local_root, 
         window.upload([str(local_root / f"f{i}.txt")], "/", ask_target=False)
     window.wait_for_transfers()
     assert 1 <= len(calls) < 5
+
+
+# -- icons view, thumbnails and image previews -------------------------------------------------
+
+
+def make_png(path, width=64, height=48, color="red"):
+    from PyQt6.QtGui import QColor, QImage
+
+    image = QImage(width, height, QImage.Format.Format_RGB32)
+    image.fill(QColor(color))
+    assert image.save(str(path), "PNG")
+
+
+def wait_until(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.005)
+    raise AssertionError("condition not reached")
+
+
+def item_named(panel, name):
+    tree = panel.tree
+    return next(tree.topLevelItem(i) for i in range(tree.topLevelItemCount()) if tree.topLevelItem(i).text(0) == name)
+
+
+@pytest.fixture
+def details_afterwards(window):
+    yield
+    for side in ("local", "remote"):
+        window.settings.setValue(f"view_mode/{side}", "details")
+
+
+def test_icons_view_shares_items_selection_and_filter(window, local_root, details_afterwards):
+    from lxscp.panels import ICONS
+
+    for name in ("alpha.txt", "beta.txt", "gamma.png"):
+        (local_root / name).write_text("x")
+    window.local.refresh()
+    window._set_active(window.local)
+    window.act_view_icons.trigger()
+    panel = window.local
+    assert panel.view_mode == ICONS and panel.views.currentWidget() is panel.icon_view
+    assert window.settings.value("view_mode/local") == ICONS  # remembered for new tabs
+    assert window.settings.value("view_mode/remote", "details") == "details"
+    select(panel, "beta.txt")
+    assert [e.name for e in panel.selected_entries()] == ["beta.txt"]
+    assert panel.icon_view.selectionModel() is panel.tree.selectionModel()
+    panel.start_filter("al")
+    row = panel.tree.indexOfTopLevelItem(item_named(panel, "beta.txt"))
+    assert panel.icon_view.isRowHidden(row)
+    panel.clear_filter()
+    assert not panel.icon_view.isRowHidden(row)
+    window.add_tab()
+    assert window.local.view_mode == ICONS and window.remote.view_mode == "details"
+    window.act_view_details.trigger()
+    assert window.local.view() is window.local.tree
+
+
+def test_icons_view_drop_and_context_menu_signals(window, local_root, monkeypatch, details_afterwards):
+    shown = []
+    monkeypatch.setattr(window, "_context_menu", lambda panel, pos: shown.append(panel))
+    monkeypatch.setattr(window, "download", lambda *a, **k: True)
+    window.local.set_view_mode("icons")
+    (local_root / "a.txt").write_text("x")
+    window.local.refresh()
+    dropped, menus = [], []
+    window.local.tree.files_dropped.connect(lambda *a: dropped.append(a))
+    window.local.context_menu_requested.connect(menus.append)
+    window.local.icon_view.files_dropped.emit(["/r/x"], "remote", "")
+    window.local.icon_view.customContextMenuRequested.emit(window.local.icon_view.rect().center())
+    assert dropped == [(["/r/x"], "remote", "")] and len(menus) == 1 and shown == [window.local]
+
+
+def test_local_thumbnails_load_for_images_only(window, local_root, details_afterwards):
+    make_png(local_root / "a.png")
+    make_png(local_root / "b.png", color="blue")
+    (local_root / "broken.png").write_bytes(b"not an image")
+    (local_root / "notes.txt").write_text("x")
+    window.local.refresh()
+    panel = window.local
+    assert not item_named(panel, "a.png").has_thumbnail  # Details view: nothing is read
+    panel.set_view_mode("icons")
+    wait_until(lambda: item_named(panel, "a.png").has_thumbnail and item_named(panel, "b.png").has_thumbnail)
+    wait_until(lambda: not panel.image_loader().busy())
+    assert not item_named(panel, "broken.png").has_thumbnail
+    assert not item_named(panel, "notes.txt").has_thumbnail
+    # Thumbnails are kept: listing the folder again shows them straight away.
+    panel.refresh()
+    assert item_named(panel, "a.png").has_thumbnail
+
+
+def test_remote_thumbnails_are_read_without_writing_files(window, sftp_server, remote_root, local_root,
+                                                          tmp_path, details_afterwards):
+    make_png(remote_root / "photo.png", 300, 200)
+    assert connect(window, sftp_server)
+    before = sorted(os.listdir(tmp_path)), sorted(os.listdir(local_root))
+    window.remote.set_view_mode("icons")
+    wait_until(lambda: item_named(window.remote, "photo.png").has_thumbnail)
+    icon = item_named(window.remote, "photo.png").icon(0)
+    assert max(icon.availableSizes()[0].width(), icon.availableSizes()[0].height()) <= 128
+    assert window.remote._image_channel is not None  # its own channel: browsing is never held up
+    assert (sorted(os.listdir(tmp_path)), sorted(os.listdir(local_root))) == before
+    assert window.disconnect_session()
+    assert window.remote._image_channel is None
+
+
+def test_preview_remote_images_and_page_through_them(window, sftp_server, remote_root, local_root, tmp_path):
+    make_png(remote_root / "a.png", 640, 480)
+    make_png(remote_root / "b.png", 20, 10, color="green")
+    (remote_root / "c.txt").write_text("x")
+    assert connect(window, sftp_server)
+    before = sorted(os.listdir(tmp_path)), sorted(os.listdir(local_root))
+    window.remote._on_item_activated(item_named(window.remote, "a.png"), 0)  # double-click
+    preview = window._preview
+    assert preview.isVisible() and [e.name for e in preview.entries] == ["a.png", "b.png"]
+    wait_until(lambda: preview.image_size is not None)
+    assert (preview.image_size.width(), preview.image_size.height()) == (640, 480)
+    assert "640 × 480" in preview.info.text() and "1 of 2" in preview.info.text()
+    QTest.keyClick(preview, Qt.Key.Key_Right)
+    wait_until(lambda: preview.image_size is not None)
+    assert (preview.image_size.width(), preview.image_size.height()) == (20, 10)
+    assert [e.name for e in window.remote.selected_entries()] == ["b.png"]  # follows the preview
+    QTest.keyClick(preview, Qt.Key.Key_Right)  # wraps around
+    wait_until(lambda: preview.image_size is not None and preview.index == 0)
+    QTest.keyClick(preview, Qt.Key.Key_Escape)
+    assert not preview.isVisible() and preview.entries == []
+    assert (sorted(os.listdir(tmp_path)), sorted(os.listdir(local_root))) == before
+    assert window.queue.jobs == []  # no download job either
+
+
+def test_preview_with_f3_space_and_errors(window, local_root):
+    make_png(local_root / "pic.png")
+    (local_root / "bad.png").write_bytes(b"nope")
+    (local_root / "doc.txt").write_text("x")
+    window.local.refresh()
+    window._set_active(window.local)
+    select(window.local, "doc.txt")
+    window.act_preview.trigger()  # not an image: nothing to show
+    assert window._preview is None
+    select(window.local, "pic.png")
+    window.local.tree.setFocus()
+    QTest.keyClick(window.local.tree, Qt.Key.Key_Space)
+    preview = window._preview
+    wait_until(lambda: preview.image_size is not None)
+    preview.close()
+    select(window.local, "bad.png")
+    window.act_preview.trigger()
+    wait_until(lambda: preview.error != "")
+    assert "Cannot show this image" in preview.error and preview.view.text() == preview.error
+    preview.close()
+
+
+def test_closing_a_tab_closes_its_preview_and_frees_it(window, sftp_server, remote_root, details_afterwards):
+    import weakref
+
+    for i in range(30):
+        make_png(remote_root / f"p{i}.png", 400, 300)
+    params = {"host": "127.0.0.1", "port": sftp_server.port, "username": USERNAME, "password": PASSWORD}
+    window.answers = [True]
+    assert connect(window, sftp_server)
+    assert window.open_session(params)
+    tab = window.tab
+    settle(tab.remote)
+    tab.remote.set_view_mode("icons")  # thumbnails loading when the tab closes
+    window.preview_image(tab.remote, item_named(tab.remote, "p0.png").entry)
+    loader = tab.remote.image_loader()
+    ref = weakref.ref(tab)
+    del tab
+    assert window.close_tab(ask=False)
+    assert not window._preview.isVisible()
+    wait_until(lambda: loader._thread is None or not loader._thread.is_alive())
+    _settle_closed()
+    assert ref() is None
+
+
+# -- back and forward --------------------------------------------------------------------------
+
+
+def test_mouse_back_and_forward_buttons_go_through_visited_folders(window, sftp_server, remote_root):
+    from PyQt6.QtCore import QPoint
+
+    (remote_root / "a" / "deep").mkdir(parents=True)
+    (remote_root / "b").mkdir()
+    assert connect(window, sftp_server)
+    panel = window.remote
+    assert not panel.can_go_back()
+    for path in ("/a", "/a/deep", "/b"):
+        panel.navigate(path)
+        settle(panel)
+    panel.refresh()  # refreshing is not a move
+    settle(panel)
+
+    def click(button, view=None):
+        view = view or panel.view()
+        QTest.mouseClick(view.viewport(), button, Qt.KeyboardModifier.NoModifier, QPoint(5, 5))
+        settle(panel)
+
+    click(Qt.MouseButton.BackButton)
+    assert panel.current_path == "/a/deep"
+    click(Qt.MouseButton.BackButton)
+    assert panel.current_path == "/a"
+    assert [e.name for e in panel.target_entries()] == ["deep"]  # cursor on the folder we came from
+    click(Qt.MouseButton.ForwardButton)
+    assert panel.current_path == "/a/deep"
+    panel.set_view_mode("icons")  # works in the Icons view too
+    click(Qt.MouseButton.BackButton)
+    assert panel.current_path == "/a"
+    panel.set_view_mode("details")
+    click(Qt.MouseButton.BackButton)
+    assert panel.current_path == "/" and not panel.can_go_back()
+    click(Qt.MouseButton.BackButton)  # nothing further back: stays put
+    assert panel.current_path == "/"
+    # Going somewhere new drops the Forward list, like a web browser.
+    panel.navigate("/b")
+    settle(panel)
+    assert not panel.can_go_forward()
+
+
+def test_back_skips_folders_that_are_gone_and_keyboard_works(window, local_root, monkeypatch):
+    import shutil
+
+    from PyQt6.QtWidgets import QMessageBox
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a))
+
+    (local_root / "one").mkdir()
+    (local_root / "two").mkdir()
+    panel = window.local
+    panel.navigate(str(local_root / "one"))
+    panel.navigate(str(local_root / "two"))
+    shutil.rmtree(local_root / "one")
+    window.activateWindow()  # shortcuts only reach the active window
+    QTest.qWaitForWindowExposed(window)
+    QApplication.processEvents()
+    panel.tree.setFocus()
+    QTest.keySequence(panel.tree, QKeySequence(QKeySequence.StandardKey.Back))
+    assert panel.current_path == str(local_root / "two")  # "one" is gone (error shown)...
+    assert len(warnings) == 1 and panel.can_go_back()  # ...and forgotten
+    QTest.keySequence(panel.tree, QKeySequence(QKeySequence.StandardKey.Back))
+    assert panel.current_path == str(local_root)
+    QTest.keySequence(panel.tree, QKeySequence(QKeySequence.StandardKey.Forward))
+    assert panel.current_path == str(local_root / "two")

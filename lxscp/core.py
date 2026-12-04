@@ -593,6 +593,23 @@ class RemoteSession:
         )
 
     @_locked
+    def read_bytes(self, path: str, limit: int) -> bytes:
+        """Read a remote file into memory (for previews: nothing is written to disk).
+
+        Raises ValueError if the file is bigger than ``limit`` bytes.
+        """
+        with self._require().open(normalize_remote_path(path), "rb") as fh:
+            size = fh.stat().st_size or 0
+            if size > limit:
+                raise ValueError(f"The file is too big to preview ({format_size(size)}).")
+            if size:
+                fh.prefetch(size)
+            data = fh.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("The file is too big to preview.")
+        return data
+
+    @_locked
     def exists(self, path: str) -> bool:
         try:
             self._require().stat(path)

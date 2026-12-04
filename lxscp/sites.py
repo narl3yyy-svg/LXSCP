@@ -5,7 +5,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, fields
 from typing import List, Optional, Tuple
 
 import paramiko
@@ -26,7 +26,6 @@ class Site:
     local_dir: str = ""
     save_password: bool = False
     save_passphrase: bool = False
-    bookmarks: List[str] = field(default_factory=list)  # remote folders; older sites.json files have none
 
 
 class SiteStore:
@@ -45,8 +44,6 @@ class SiteStore:
         for item in raw if isinstance(raw, list) else []:
             if isinstance(item, dict) and item.get("name") and item.get("host"):
                 values = {k: v for k, v in item.items() if k in known}
-                bookmarks = values.get("bookmarks")
-                values["bookmarks"] = [b for b in bookmarks if isinstance(b, str)] if isinstance(bookmarks, list) else []
                 sites.append(Site(**values))
         return sorted(sites, key=lambda s: s.name.casefold())
 
@@ -95,15 +92,6 @@ class SiteStore:
 
     def find(self, name: str) -> Optional[Site]:
         return next((s for s in self.load() if s.name == name), None)
-
-    def set_bookmarks(self, name: str, bookmarks: List[str]) -> None:
-        """Replace a site's bookmarked remote folders (kept in order, without duplicates)."""
-        sites = self.load()
-        for site in sites:
-            if site.name == name:
-                site.bookmarks = list(dict.fromkeys(bookmarks))
-                self.save_all(sites)
-                return
 
     def import_ssh_config(self, config: Optional[paramiko.SSHConfig] = None) -> Tuple[List[str], List[str]]:
         """Create a site for every concrete Host in ~/.ssh/config.

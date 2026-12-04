@@ -44,9 +44,16 @@ between them over SSH/SFTP.
 - **Tabs**: open several sessions at once (`Ctrl+T`). Each tab has its own connection, local and remote
   panels and transfer queue; the tab bar appears once a second session is open. *New Session* while
   connected opens the new session in a tab
+- **Image previews** without downloading: double-click an image (or press `Space` / `F3`) to view it,
+  with `←` / `→` to go through the folder's other images. The image is read into memory over a
+  separate SFTP channel; nothing is saved to disk. `F4` still opens it in your own application
+- **Details or Icons view** for each panel (the buttons next to the path, or `Ctrl+1` / `Ctrl+2`). The
+  Icons view shows thumbnails of images (up to 20 MB each), loaded in the background for what is
+  on screen; the choice is remembered for the local and the remote side
+- **Back and Forward** through the folders you visited, like a web browser: the mouse's Back and
+  Forward buttons, or `Alt+←` / `Alt+→` (`Cmd+[` / `Cmd+]` on macOS), separately in each panel
 - **Filter** the list by typing (or `Ctrl+F`); `Esc` clears it. **Show hidden files** toggles dot
   files (`Ctrl+H`, remembered)
-- **Bookmarks** of remote folders, saved per site (the bookmark button next to the remote path, or `Ctrl+B`)
 - Right-click: **Copy Path**, **Copy sftp:// URL**, **Open Containing Folder** (local) and
   **Open SSH Terminal Here** (`Ctrl+P`), which starts your terminal with `ssh` in that remote folder
   (`$TERMINAL`, then x-terminal-emulator, gnome-terminal, konsole or xterm; Terminal.app on macOS),
@@ -82,11 +89,13 @@ between them over SSH/SFTP.
 | Synchronize | `Ctrl+S` | `Cmd+S` |
 | Keep remote folder up to date (on/off) | `Ctrl+U` | `Cmd+U` |
 | Parent directory | `Backspace` / `Alt+Up` | `Cmd+Up` |
+| Back / forward (previous folder) | mouse Back / Forward buttons, `Alt+←` / `Alt+→` | mouse buttons, `Cmd+[` / `Cmd+]` |
 | Open folder / file | `Enter` | `Return` |
+| Preview image | `Space` / `F3` / double-click | `Space` / `F3` |
+| Details / Icons view | `Ctrl+1` / `Ctrl+2` | `Cmd+1` / `Cmd+2` |
 | Switch panel | `Tab` | `Tab` |
 | Filter the list | type, or `Ctrl+F` (`Esc` clears) | type, or `Cmd+F` |
 | Show / hide hidden files | `Ctrl+H` | `Cmd+Shift+.` |
-| Bookmark the remote folder | `Ctrl+B` | `Cmd+B` |
 | Open SSH terminal here | `Ctrl+P` | `Cmd+P` |
 | New tab / close tab | `Ctrl+T` / `Ctrl+W` | `Cmd+T` / `Cmd+W` |
 | Quit | `Ctrl+Q` | `Cmd+Q` |
@@ -171,7 +180,7 @@ Ubuntu / Debian:
 
 ```bash
 ./packaging/debian/build-deb.sh
-sudo apt install --reinstall ./dist/lxscp_0.3.1_all.deb
+sudo apt install --reinstall ./dist/lxscp_0.4.0_all.deb
 ```
 
 Arch Linux:
@@ -248,7 +257,7 @@ python3 -m venv .venv
 
 | | Linux | macOS |
 | --- | --- | --- |
-| Saved sites (with their bookmarks), accepted host keys | `~/.config/lxscp/` | `~/.config/lxscp/` |
+| Saved sites, accepted host keys | `~/.config/lxscp/` | `~/.config/lxscp/` |
 | Saved passwords and passphrases | desktop keyring (GNOME Keyring / KWallet) | Keychain |
 | Window size and layout, last folder, show hidden files, compare subfolders, F5 behaviour | `~/.config/lxscp/lxscp.conf` | `~/Library/Preferences/com.lxscp.lxscp.plist` |
 

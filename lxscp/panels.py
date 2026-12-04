@@ -5,18 +5,32 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import threading
 import time
 from typing import Callable, List, Optional
 
-from PyQt6.QtCore import QCoreApplication, QItemSelectionModel, QMimeData, QMimeDatabase, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QItemSelectionModel,
+    QMimeData,
+    QMimeDatabase,
+    QPoint,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+)
 from PyQt6.QtGui import QBrush, QColor, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMenu,
+    QListView,
     QMessageBox,
+    QStackedWidget,
     QStyle,
     QToolButton,
     QTreeWidget,
@@ -37,6 +51,14 @@ from lxscp.core import (
     remote_parent,
 )
 from lxscp.dialogs import Worker
+from lxscp.preview import (
+    THUMBNAIL_LIMIT,
+    ImageLoader,
+    cache_thumbnail,
+    cached_thumbnail,
+    is_image,
+    thumbnail_key,
+)
 
 # Background listings that are still running, kept alive even if their panel is gone.
 _RUNNING: set = set()
@@ -47,6 +69,8 @@ ListingDone = Callable[[Optional[List[FileEntry]], Optional[BaseException]], Non
 MIME_TYPE = "application/x-lxscp-paths"
 COLUMNS = ["Name", "Size", "Type", "Changed", "Rights", "Owner", "Compare"]
 COMPARE_COLUMN = 6
+DETAILS, ICONS = "details", "icons"
+HISTORY_LIMIT = 100  # folders remembered for Back
 
 # Comparison results as seen from one panel: (text, background colour). The text means the
 # colour is never the only cue.
@@ -77,6 +101,7 @@ class EntryItem(QTreeWidgetItem):
     def __init__(self, entry: FileEntry, is_parent: bool = False):
         self.entry = entry
         self.is_parent = is_parent
+        self.has_thumbnail = False
         if is_parent:
             super().__init__(["..", "", "Parent directory", "", "", "", ""])
         else:
@@ -122,70 +147,23 @@ class EntryItem(QTreeWidgetItem):
         return self.entry.name < other.entry.name
 
 
-class FileTree(QTreeWidget):
-    """Tree widget with drag & drop between the two panels."""
+class _ListBehaviour:
+    """What both views of a panel share: type-to-filter, Space to preview, and drop handling."""
 
-    files_dropped = pyqtSignal(list, str, str)  # paths, source side, target folder
-    focused = pyqtSignal()
+    side: str
 
-    def __init__(self, side: str, parent=None):
-        super().__init__(parent)
-        self.side = side
-        self.setHeaderLabels(COLUMNS)
-        self.setRootIsDecorated(False)
-        self.setUniformRowHeights(True)
-        self.setAllColumnsShowFocus(True)
-        self.setAlternatingRowColors(True)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.setSortingEnabled(True)
-        self.sortByColumn(0, Qt.SortOrder.AscendingOrder)
-        self.setDragEnabled(True)
-        self.setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
-        self.setDefaultDropAction(Qt.DropAction.CopyAction)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.header().setStretchLastSection(False)
-        self.setColumnWidth(0, 240)
-        self.setColumnWidth(1, 80)
-        self.setColumnWidth(2, 110)
-        self.setColumnWidth(3, 140)
-        self.setColumnWidth(4, 80)
-        self.setColumnWidth(5, 80)
-        self.setColumnWidth(COMPARE_COLUMN, 130)
-        self.setColumnHidden(COMPARE_COLUMN, True)  # shown while comparison marks are on
-
-    typed = pyqtSignal(str)  # printable text typed while the list has focus (starts the filter)
-
-    def focusInEvent(self, event):
-        super().focusInEvent(event)
-        self.focused.emit()
-
-    def keyPressEvent(self, event):
+    def _special_key(self, event) -> bool:
         text = event.text()
         modifiers = event.modifiers() & ~Qt.KeyboardModifier.ShiftModifier & ~Qt.KeyboardModifier.KeypadModifier
-        if text and text.isprintable() and not text.isspace() and modifiers == Qt.KeyboardModifier.NoModifier:
+        if modifiers != Qt.KeyboardModifier.NoModifier:
+            return False
+        if event.key() == Qt.Key.Key_Space:
+            self.preview.emit()
+            return True
+        if text and text.isprintable() and not text.isspace():
             self.typed.emit(text)
-            return
-        super().keyPressEvent(event)
-
-    # -- drag ------------------------------------------------------------------
-
-    def mimeTypes(self):
-        return [MIME_TYPE, "text/uri-list"]
-
-    def mimeData(self, items):
-        paths = [i.entry.path for i in items if isinstance(i, EntryItem) and not i.is_parent]
-        data = QMimeData()
-        data.setData(MIME_TYPE, json.dumps({"side": self.side, "paths": paths}).encode())
-        if self.side == "local":
-            data.setUrls([QUrl.fromLocalFile(p) for p in paths])
-        return data
-
-    def supportedDropActions(self):
-        return Qt.DropAction.CopyAction
-
-    # -- drop ------------------------------------------------------------------
+            return True
+        return False
 
     @staticmethod
     def decode(mime: QMimeData):
@@ -230,12 +208,118 @@ class FileTree(QTreeWidget):
             event.ignore()
             return
         target = ""
-        item = self.itemAt(event.position().toPoint())
-        if isinstance(item, EntryItem) and item.entry.is_dir:
+        item = self._item_at(event.position().toPoint())
+        if isinstance(item, EntryItem) and item.entry.is_dir and not item.is_parent:
             target = item.entry.path
         event.setDropAction(Qt.DropAction.CopyAction)
         event.accept()
         self.files_dropped.emit(paths, "local" if side == "external" else side, target)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.focused.emit()
+
+
+class FileTree(_ListBehaviour, QTreeWidget):
+    """The Details view: a sortable list with drag & drop between the two panels."""
+
+    files_dropped = pyqtSignal(list, str, str)  # paths, source side, target folder
+    focused = pyqtSignal()
+    typed = pyqtSignal(str)  # printable text typed while the list has focus (starts the filter)
+    preview = pyqtSignal()  # Space
+
+    def __init__(self, side: str, parent=None):
+        super().__init__(parent)
+        self.side = side
+        self.setHeaderLabels(COLUMNS)
+        self.setRootIsDecorated(False)
+        self.setUniformRowHeights(True)
+        self.setAllColumnsShowFocus(True)
+        self.setAlternatingRowColors(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSortingEnabled(True)
+        self.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.header().setStretchLastSection(False)
+        self.setColumnWidth(0, 240)
+        self.setColumnWidth(1, 80)
+        self.setColumnWidth(2, 110)
+        self.setColumnWidth(3, 140)
+        self.setColumnWidth(4, 80)
+        self.setColumnWidth(5, 80)
+        self.setColumnWidth(COMPARE_COLUMN, 130)
+        self.setColumnHidden(COMPARE_COLUMN, True)  # shown while comparison marks are on
+
+    def keyPressEvent(self, event):
+        if not self._special_key(event):
+            super().keyPressEvent(event)
+
+    def _item_at(self, pos):
+        return self.itemAt(pos)
+
+    def mimeTypes(self):
+        return [MIME_TYPE, "text/uri-list"]
+
+    def mimeData(self, items):
+        paths = [i.entry.path for i in items if isinstance(i, EntryItem) and not i.is_parent]
+        data = QMimeData()
+        data.setData(MIME_TYPE, json.dumps({"side": self.side, "paths": paths}).encode())
+        if self.side == "local":
+            data.setUrls([QUrl.fromLocalFile(p) for p in paths])
+        return data
+
+    def supportedDropActions(self):
+        return Qt.DropAction.CopyAction
+
+
+class IconView(_ListBehaviour, QListView):
+    """The Icons view: the same items, selection and sort order as the panel's FileTree, shown
+    as a grid of large icons (image thumbnails)."""
+
+    files_dropped = pyqtSignal(list, str, str)
+    focused = pyqtSignal()
+    typed = pyqtSignal(str)
+    preview = pyqtSignal()
+    ICON_SIZE = 96
+
+    def __init__(self, tree: FileTree, parent=None):
+        super().__init__(parent)
+        self.tree = tree
+        self.side = tree.side
+        self.setModel(tree.model())
+        own = self.selectionModel()
+        self.setSelectionModel(tree.selectionModel())  # one selection, whichever view is shown
+        own.deleteLater()
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setMovement(QListView.Movement.Static)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setLayoutMode(QListView.LayoutMode.Batched)
+        self.setBatchSize(1000)
+        self.setUniformItemSizes(True)
+        self.setWordWrap(True)
+        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.setIconSize(QSize(self.ICON_SIZE, self.ICON_SIZE))
+        self.setGridSize(QSize(self.ICON_SIZE + 32, self.ICON_SIZE + 44))
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+    def keyPressEvent(self, event):
+        if not self._special_key(event):
+            super().keyPressEvent(event)
+
+    def _item_at(self, pos):
+        index = self.indexAt(pos)
+        return self.tree.itemFromIndex(index) if index.isValid() else None
 
 
 class FilePanel(QWidget):
@@ -243,6 +327,9 @@ class FilePanel(QWidget):
 
     activated = pyqtSignal()  # the panel got focus
     file_opened = pyqtSignal(object)  # FileEntry of a double-clicked file
+    preview_requested = pyqtSignal(object)  # FileEntry of an image to preview
+    context_menu_requested = pyqtSignal(QPoint)  # global position
+    view_mode_changed = pyqtSignal(str)  # DETAILS or ICONS, when the user switches
 
     def __init__(self, side: str, title: str, parent=None):
         super().__init__(parent)
@@ -276,15 +363,58 @@ class FilePanel(QWidget):
         header.addWidget(self.home_button)
         header.addWidget(self.refresh_button)
 
+        # Details (a sortable list) or Icons (a grid with image thumbnails); both show the same
+        # items and selection, so everything else works the same in either.
+        self.details_button = tool("view-list-details", QStyle.StandardPixmap.SP_FileDialogDetailedView,
+                                   "Details view", lambda: self.set_view_mode(DETAILS, by_user=True))
+        self.icons_button = tool("view-list-icons", QStyle.StandardPixmap.SP_FileDialogListView,
+                                 "Icons view (shows image thumbnails)", lambda: self.set_view_mode(ICONS, by_user=True))
+        for button in (self.details_button, self.icons_button):
+            button.setCheckable(True)
+            header.addWidget(button)
+        self.details_button.setChecked(True)
+        self.view_mode = DETAILS
+
         self.tree = FileTree(side)
+        self.icon_view = IconView(self.tree)
+        self.views = QStackedWidget()
+        self.views.addWidget(self.tree)
+        self.views.addWidget(self.icon_view)
         self.tree.itemActivated.connect(self._on_item_activated)
+        self.icon_view.activated.connect(lambda index: self._on_item_activated(self.tree.itemFromIndex(index), 0))
         self.tree.itemSelectionChanged.connect(self._update_footer)
-        self.tree.focused.connect(self.activated.emit)
+        for view in (self.tree, self.icon_view):
+            view.focused.connect(self.activated.emit)
+            view.typed.connect(self.start_filter)
+            view.preview.connect(self.preview_focused)
+            view.customContextMenuRequested.connect(
+                lambda pos, v=view: self.context_menu_requested.emit(v.viewport().mapToGlobal(pos)))
+            # Backspace like WinSCP; Alt+Up / Ctrl+Up (Cmd+Up on macOS) like file managers and Finder.
+            for key in ("Backspace", "Alt+Up", "Ctrl+Up"):
+                QShortcut(QKeySequence(key), view,
+                          context=Qt.ShortcutContext.WidgetShortcut).activated.connect(self.go_up)
+        self.icon_view.files_dropped.connect(self.tree.files_dropped.emit)
         self.path_edit.installEventFilter(self)
-        # Backspace like WinSCP; Alt+Up / Ctrl+Up (Cmd+Up on macOS) like file managers and Finder.
-        for key in ("Backspace", "Alt+Up", "Ctrl+Up"):
-            QShortcut(QKeySequence(key), self.tree,
-                      context=Qt.ShortcutContext.WidgetShortcut).activated.connect(self.go_up)
+
+        # Thumbnails are loaded for what is on screen (and a screen above and below it), shortly
+        # after scrolling or resizing stops.
+        self._loader: Optional[ImageLoader] = None
+        self._image_items: dict = {}  # path -> EntryItem, for images in the folder
+        self._thumb_failed: set = set()
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setSingleShot(True)
+        self._thumb_timer.setInterval(60)
+        self._thumb_timer.timeout.connect(self._load_visible_thumbnails)
+        self.icon_view.verticalScrollBar().valueChanged.connect(self._thumb_timer.start)
+        self.icon_view.viewport().installEventFilter(self)
+        self.tree.viewport().installEventFilter(self)
+        self._back: List[str] = []  # folders to go back to, most recent last
+        self._forward: List[str] = []
+        # Alt+Left / Alt+Right; Cmd+[ / Cmd+] on macOS.
+        for key, slot in ((QKeySequence.StandardKey.Back, self.go_back),
+                          (QKeySequence.StandardKey.Forward, self.go_forward)):
+            QShortcut(QKeySequence(key), self, context=Qt.ShortcutContext.WidgetWithChildrenShortcut
+                      ).activated.connect(slot)
 
         # Type-to-filter: Ctrl+F, or just start typing in the list. Escape clears it.
         self.filter_edit = QLineEdit()
@@ -293,7 +423,6 @@ class FilePanel(QWidget):
         self.filter_edit.textChanged.connect(self._apply_filter)
         self.filter_edit.setVisible(False)
         self.filter_edit.installEventFilter(self)
-        self.tree.typed.connect(self.start_filter)
         QShortcut(QKeySequence("Ctrl+F"), self, context=Qt.ShortcutContext.WidgetWithChildrenShortcut
                   ).activated.connect(lambda: self.start_filter(""))
         self.show_hidden = True
@@ -303,7 +432,7 @@ class FilePanel(QWidget):
         layout.setContentsMargins(2, 2, 2, 2)
         layout.addLayout(header)
         layout.addWidget(self.filter_edit)
-        layout.addWidget(self.tree, 1)
+        layout.addWidget(self.views, 1)
         layout.addWidget(self.footer)
         self._entries: List[FileEntry] = []  # what is shown (hidden files left out if they are off)
         self._all_entries: List[FileEntry] = []  # everything in the folder
@@ -314,21 +443,127 @@ class FilePanel(QWidget):
         self.loading = False
 
     def eventFilter(self, obj, event):
+        if obj in (self.tree.viewport(), self.icon_view.viewport(), self.path_edit, self.filter_edit) \
+                and self._mouse_history_button(event):
+            return True
+        if obj is self.icon_view.viewport() and event.type() == QEvent.Type.Resize:
+            self._thumb_timer.start()
         if obj is self.path_edit and event.type() == event.Type.FocusIn:
             self.activated.emit()
         if obj is self.filter_edit and event.type() == event.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
                 self.clear_filter()
-                self.tree.setFocus()
+                self.view().setFocus()
                 return True
             if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self.tree.setFocus()
+                self.view().setFocus()
                 if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     item = self.tree.currentItem()
                     if item is not None and not item.isHidden():
                         self._on_item_activated(item, 0)
                 return True
         return super().eventFilter(obj, event)
+
+    # -- views, thumbnails and previews -------------------------------------------
+
+    def view(self) -> QAbstractItemView:
+        """The view being shown (Details or Icons)."""
+        return self.icon_view if self.view_mode == ICONS else self.tree
+
+    def set_view_mode(self, mode: str, by_user: bool = False) -> None:
+        mode = ICONS if mode == ICONS else DETAILS
+        self.details_button.setChecked(mode == DETAILS)
+        self.icons_button.setChecked(mode == ICONS)
+        if mode == self.view_mode:
+            return
+        had_focus = self.view().hasFocus()
+        self.view_mode = mode
+        self.views.setCurrentWidget(self.view())
+        current = self.tree.currentIndex()
+        if current.isValid():
+            self.view().scrollTo(current)
+        if had_focus:
+            self.view().setFocus()
+        self._thumb_timer.start()
+        if by_user:
+            self.view_mode_changed.emit(mode)
+
+    def read_bytes(self, path: str, limit: int) -> bytes:
+        """Read a file into memory, for thumbnails and previews (called from a background thread)."""
+        raise NotImplementedError
+
+    def image_loader(self) -> ImageLoader:
+        if self._loader is None:
+            self._loader = ImageLoader(self.read_bytes, self)
+            self._loader.thumbnail_ready.connect(self._on_thumbnail)
+            self._loader.thumbnail_failed.connect(self._thumb_failed.add)
+        return self._loader
+
+    def _load_visible_thumbnails(self) -> None:
+        if self.view_mode != ICONS or self.loading or not self._image_items:
+            if self._loader is not None:
+                self._loader.want_thumbnails([])
+            return
+        view = self.icon_view
+        shown = view.viewport().rect()
+        nearby = shown.adjusted(0, -shown.height(), 0, shown.height())
+        wanted = []
+        for path, item in self._image_items.items():
+            if item.has_thumbnail or item.isHidden() or item.entry.size > THUMBNAIL_LIMIT:
+                continue
+            key = thumbnail_key(item.entry)
+            if key in self._thumb_failed:
+                continue
+            rect = view.visualRect(self.tree.indexFromItem(item))
+            if not rect.intersects(nearby):
+                continue
+            icon = cached_thumbnail(key)
+            if icon is not None:
+                item.setIcon(0, icon)
+                item.has_thumbnail = True
+                continue
+            wanted.append((not rect.intersects(shown), rect.y(), rect.x(), key, path))
+        wanted.sort(key=lambda w: w[:3])  # what is on screen first, top to bottom
+        if wanted or self._loader is not None:
+            self.image_loader().want_thumbnails([(key, path) for *_, key, path in wanted])
+
+    def _on_thumbnail(self, key, image) -> None:
+        icon = cache_thumbnail(key, image)
+        item = self._image_items.get(key[0])
+        if item is not None and thumbnail_key(item.entry) == key:
+            item.setIcon(0, icon)
+            item.has_thumbnail = True
+
+    def preview_entries(self) -> List[FileEntry]:
+        """The images of the folder, in the order shown (filtered-out ones left out)."""
+        out = []
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if isinstance(item, EntryItem) and not item.is_parent and not item.isHidden() \
+                    and item.entry.path in self._image_items:
+                out.append(item.entry)
+        return out
+
+    def preview_focused(self) -> None:
+        entry = self.focused_entry()
+        if entry is not None and is_image(entry):
+            self.preview_requested.emit(entry)
+
+    def select_name(self, name: str) -> None:
+        """Make the entry called ``name`` the current, only selected one (e.g. while previewing)."""
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if isinstance(item, EntryItem) and not item.is_parent and item.entry.name == name:
+                self.tree.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                self.view().scrollTo(self.tree.indexFromItem(item))
+                return
+
+    def shutdown(self, timeout_ms: int = 0) -> None:
+        """Stop background work for good (the panel is being closed)."""
+        self._request += 1
+        self._thumb_timer.stop()
+        if self._loader is not None:
+            self._loader.close()
 
     # -- filter and hidden files -------------------------------------------------
 
@@ -351,6 +586,7 @@ class FilePanel(QWidget):
                 continue
             hide = bool(needle) and (item.is_parent or needle not in item.entry.name.casefold())
             item.setHidden(hide)
+            self.icon_view.setRowHidden(i, hide)
             if hide:
                 item.setSelected(False)
             elif first is None and not item.is_parent:
@@ -359,6 +595,7 @@ class FilePanel(QWidget):
         if needle and first is not None and (current is None or current.isHidden()):
             self.tree.setCurrentItem(first, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
         self._update_footer()
+        self._thumb_timer.start()
 
     def set_show_hidden(self, show: bool) -> None:
         """Show or hide dot files, keeping what is selected."""
@@ -409,8 +646,11 @@ class FilePanel(QWidget):
         done(entries, None)
 
     def navigate(self, path: str, select: Optional[List[str]] = None, show_errors: bool = True,
-                 on_error: Optional[Callable[[], None]] = None) -> bool:
+                 on_error: Optional[Callable[[], None]] = None, history: str = "new") -> bool:
         """Show ``path``. ``on_error`` runs if it cannot be listed.
+
+        ``history`` says how the move is remembered: "new" (a normal move, which Back undoes),
+        "back" or "forward" (moving through the remembered folders).
 
         Returns False if the panel is unavailable or a synchronous listing failed; a
         background listing returns True as soon as it has started.
@@ -422,16 +662,21 @@ class FilePanel(QWidget):
         self._last_ok = True
         self.set_loading(True)
         self.start_listing(path, lambda entries, error: self._on_listed(
-            request, path, select or [], show_errors, on_error, entries, error))
+            request, path, select or [], show_errors, on_error, entries, error, history))
         return self._last_ok
 
-    def _on_listed(self, request, path, select, show_errors, on_error, entries, error) -> None:
+    def _on_listed(self, request, path, select, show_errors, on_error, entries, error, history="new") -> None:
         if request != self._request:
             return  # the user has gone somewhere else in the meantime
         self.set_loading(False)
         if error is not None:
             self._last_ok = False
             self.path_edit.setText(self.current_path)
+            if history in ("back", "forward"):
+                # The remembered folder is gone: forget it, so Back/Forward skip it next time.
+                stack = self._back if history == "back" else self._forward
+                if stack and stack[-1] == path:
+                    stack.pop()
             if show_errors:
                 QMessageBox.warning(self, "Error", f"Cannot open '{path}':\n{error}")
             if on_error is not None:
@@ -439,6 +684,7 @@ class FilePanel(QWidget):
             return
         if path != self.current_path:
             self.clear_filter()  # a filter belongs to the folder it was typed in
+            self._remember(self.current_path, path, history)
         self.current_path = path
         self.path_edit.setText(path)
         self._populate(entries, select)
@@ -447,15 +693,74 @@ class FilePanel(QWidget):
     def after_listing(self, request: int) -> None:
         """Hook run once a listing is shown."""
 
+    # -- back and forward ----------------------------------------------------------
+
+    def _remember(self, old: str, new: str, how: str) -> None:
+        if how == "back":
+            if self._back and self._back[-1] == new:
+                self._back.pop()
+            if old:
+                self._forward.append(old)
+        elif how == "forward":
+            if self._forward and self._forward[-1] == new:
+                self._forward.pop()
+            if old:
+                self._back.append(old)
+        else:
+            if old:
+                self._back.append(old)
+            self._forward.clear()
+        del self._back[:-HISTORY_LIMIT]
+        del self._forward[:-HISTORY_LIMIT]
+
+    def can_go_back(self) -> bool:
+        return bool(self._back)
+
+    def can_go_forward(self) -> bool:
+        return bool(self._forward)
+
+    def go_back(self) -> None:
+        """The folder shown before this one (mouse Back button, Alt+Left)."""
+        if self._back and self.is_available():
+            self._go_through_history(self._back[-1], "back")
+
+    def go_forward(self) -> None:
+        """Undo Back (mouse Forward button, Alt+Right)."""
+        if self._forward and self.is_available():
+            self._go_through_history(self._forward[-1], "forward")
+
+    def _go_through_history(self, path: str, how: str) -> None:
+        # Coming back out of a subfolder: put the cursor on the folder we were in.
+        here = self.current_path
+        select = [os.path.basename(here.rstrip("/").rstrip(os.sep))] if here and self.parent_of(here) == path else []
+        self.navigate(path, select, history=how)
+
+    def _mouse_history_button(self, event) -> bool:
+        if event.type() != QEvent.Type.MouseButtonPress:
+            return False
+        if event.button() == Qt.MouseButton.BackButton:
+            self.go_back()
+            return True
+        if event.button() == Qt.MouseButton.ForwardButton:
+            self.go_forward()
+            return True
+        return False
+
+    def mousePressEvent(self, event):
+        # Back/Forward pressed over the path bar, buttons or footer.
+        if not self._mouse_history_button(event):
+            super().mousePressEvent(event)
+
     def set_loading(self, loading: bool) -> None:
         """Show that a listing is in progress without blocking the window."""
         self.loading = loading
-        # Disable the list area only: disabling the whole tree would move keyboard focus away.
-        self.tree.viewport().setEnabled(not loading)
-        if loading:
-            self.tree.viewport().setCursor(Qt.CursorShape.BusyCursor)
-        else:
-            self.tree.viewport().unsetCursor()
+        # Disable the list area only: disabling the whole view would move keyboard focus away.
+        for view in (self.tree, self.icon_view):
+            view.viewport().setEnabled(not loading)
+            if loading:
+                view.viewport().setCursor(Qt.CursorShape.BusyCursor)
+            else:
+                view.viewport().unsetCursor()
         if loading:
             self.footer.setText("Loading…")
         else:
@@ -488,14 +793,19 @@ class FilePanel(QWidget):
 
     def clear(self) -> None:
         self._request += 1  # drop any listing still in flight
+        self._back.clear()
+        self._forward.clear()
         self.set_loading(False)
         self.clear_filter()
+        self._image_items = {}
         self.tree.clear()
         self.current_path = ""
         self.path_edit.clear()
         self._entries = []
         self._all_entries = []
         self.footer.clear()
+        if self._loader is not None:
+            self._loader.want_thumbnails([])
 
     def _on_path_entered(self) -> None:
         text = self.path_edit.text().strip()
@@ -509,6 +819,8 @@ class FilePanel(QWidget):
             self.go_up()
         elif item.entry.is_dir:
             self.navigate(item.entry.path)
+        elif is_image(item.entry):
+            self.preview_requested.emit(item.entry)  # seen without downloading; F4 opens it
         else:
             self.file_opened.emit(item.entry)
 
@@ -542,6 +854,7 @@ class FilePanel(QWidget):
         if not self.show_hidden:
             entries = [e for e in entries if not e.name.startswith(".")]
         self._entries = entries
+        self._image_items = {}
         self.tree.setSortingEnabled(False)
         self.tree.clear()
         if not self.is_root(self.current_path):
@@ -550,9 +863,15 @@ class FilePanel(QWidget):
             item.setIcon(0, self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogToParent))
             self.tree.addTopLevelItem(item)
         items = []
+        images = self._image_items
         for entry in entries:
             item = EntryItem(entry)
-            item.setIcon(0, self._icon_for(entry))
+            icon = None
+            if is_image(entry):
+                images[entry.path] = item
+                icon = cached_thumbnail(thumbnail_key(entry))
+                item.has_thumbnail = icon is not None
+            item.setIcon(0, icon or self._icon_for(entry))
             items.append(item)
         if self._marks_path != self.current_path:
             self._marks, self._marks_path = {}, ""
@@ -576,6 +895,8 @@ class FilePanel(QWidget):
         if current is not None:
             self.tree.setCurrentItem(current, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
             self.tree.scrollToItem(current)
+            if self.view_mode == ICONS:
+                self.icon_view.scrollTo(self.tree.indexFromItem(current))
         self._apply_filter()
 
     # -- comparison marks -------------------------------------------------------
@@ -670,6 +991,16 @@ class LocalPanel(FilePanel):
     def join(self, base, name):
         return os.path.join(base, name)
 
+    def read_bytes(self, path, limit):
+        with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size > limit:
+                raise ValueError(f"The file is too big to preview ({format_size(size)}).")
+            data = fh.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("The file is too big to preview.")
+        return data
+
 
 class RemotePanel(FilePanel):
     """Remote file list. Listings run in background threads so a slow server never freezes the window."""
@@ -678,16 +1009,9 @@ class RemotePanel(FilePanel):
         super().__init__("remote", "Remote:", parent)
         self.session = session
         self._workers: set = set()
-        # Bookmarked folders of the current site; the main window fills the menu when it opens.
-        self.bookmark_menu = QMenu(self)
-        self.bookmark_button = QToolButton()
-        self.bookmark_button.setIcon(QIcon.fromTheme("bookmarks", self.style().standardIcon(
-            QStyle.StandardPixmap.SP_DirLinkIcon)))
-        self.bookmark_button.setToolTip("Bookmarked folders of this site (Ctrl+B adds the current folder)")
-        self.bookmark_button.setAutoRaise(True)
-        self.bookmark_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.bookmark_button.setMenu(self.bookmark_menu)
-        self.layout().itemAt(0).layout().addWidget(self.bookmark_button)
+        # Thumbnails and previews use their own SFTP channel, so they never hold up browsing.
+        self._image_channel: Optional[RemoteSession] = None
+        self._image_channel_lock = threading.Lock()
 
     def is_available(self):
         return self.session.is_connected()
@@ -742,12 +1066,32 @@ class RemotePanel(FilePanel):
             time.sleep(0.002)
         QCoreApplication.processEvents()
 
+    def read_bytes(self, path, limit):
+        with self._image_channel_lock:
+            channel = self._image_channel
+            if channel is None or channel.client is not self.session.client or not channel.is_connected():
+                if channel is not None:
+                    channel.disconnect()
+                channel = self._image_channel = self.session.open_channel()
+        return channel.read_bytes(path, limit)
+
+    def _close_image_channel(self) -> None:
+        with self._image_channel_lock:
+            if self._image_channel is not None:
+                self._image_channel.disconnect()
+                self._image_channel = None
+
+    def clear(self) -> None:
+        super().clear()
+        self._close_image_channel()
+
     def shutdown(self, timeout_ms: int = 3000) -> None:
         """Drop pending results and wait (up to ``timeout_ms``) for background listings to end.
 
         With ``timeout_ms=0`` it only drops them: the threads finish on their own.
         """
-        self._request += 1
+        super().shutdown()
+        self._close_image_channel()
         if not timeout_ms:
             return
         for worker in list(self._workers):

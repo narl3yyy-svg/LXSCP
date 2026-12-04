@@ -212,18 +212,14 @@ def test_site_store_passphrase_and_last_used(tmp_path):
     assert store.last_used() == "" and store.passwords.get("k") == ""
 
 
-def test_sites_bookmarks_and_old_files(tmp_path):
+def test_sites_from_older_versions_still_load(tmp_path):
     import json
 
     path = tmp_path / "sites.json"
-    # A sites.json written before bookmarks existed (and one with junk in the field).
-    path.write_text(json.dumps([{"name": "old", "host": "h", "port": 22},
-                                {"name": "odd", "host": "h", "bookmarks": "not a list"}]))
+    # Versions up to 0.3.1 saved folder bookmarks with a site: they are ignored now.
+    path.write_text(json.dumps([{"name": "old", "host": "h", "port": 22, "bookmarks": ["/var/www"]}]))
     store = SiteStore(str(path))
-    sites = {s.name: s for s in store.load()}
-    assert sites["old"].bookmarks == [] and sites["odd"].bookmarks == []
-    store.set_bookmarks("old", ["/var/www", "/etc", "/var/www"])
-    assert store.find("old").bookmarks == ["/var/www", "/etc"]
+    assert [s.name for s in store.load()] == ["old"]
     store.update_secrets("old", False, "", False, "")
-    assert store.find("old").bookmarks == ["/var/www", "/etc"]  # other changes keep them
+    assert "bookmarks" not in json.loads(path.read_text())[0]
     assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)

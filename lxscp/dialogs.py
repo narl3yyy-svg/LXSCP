@@ -382,12 +382,10 @@ class LoginDialog(QDialog):
             QMessageBox.information(self, "Save session", "Enter the key passphrase to save it with the site.")
             self.passphrase.setFocus()
             return
-        existing = self.store.find(name)
         self.store.upsert(Site(name=name, host=p["host"], port=p["port"], username=p["username"],
                                key_file=p["key_file"], remote_dir=p["remote_dir"], local_dir=p["local_dir"],
                                save_password=self.save_password.isChecked(),
-                               save_passphrase=self.save_passphrase.isChecked(),
-                               bookmarks=existing.bookmarks if existing else []),
+                               save_passphrase=self.save_passphrase.isChecked()),
                           password=p["password"], passphrase=p["passphrase"])
         self._reload_sites(select=name)
 
